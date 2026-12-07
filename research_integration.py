@@ -500,6 +500,10 @@ _JUNK_POOL_DOMAINS = {
     "tiktok.com", "linkedin.com", "x.com", "twitter.com",
     "answers.com", "ask.com", "ehow.com", "wikihow.com",
     "almanag.com", "brainly.com", "byjus.com", "gauthmath.com",
+    # Sites that must not be crawled without explicit permission, blog
+    # crawls included.
+    "mindrift.ai", "mindrift.toloka.ai", "toloka.ai", "toloka.com",
+    "label-exhed4afhtahh0b7.eastus2-01.azurewebsites.net",
 }
 _JUNK_POOL_URL_RE = re.compile(
     r"(?:facebook\.com|fb\.watch)/[^/]+/videos"
@@ -628,12 +632,59 @@ def _dedupe_skipped(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 # HTTP attempt rejects the page, and both attempts are named.
 HTTP_FALLBACK_CAP = int(os.environ.get(
     "GREYSEARCH_HTTP_FALLBACK_CAP", "") or 8)
-# per-page scrape floor (owner order 2026-12-07: the 25s fail-fast floor was
-# too small for today's JS-heavy listing pages, which render their content
-# after load): each page now gets up to this much browser time, and the
-# leftover-budget share logic on top is unchanged.
+# per-page scrape floor (owner order 2026-12-07, second pass: 180s so slow
+# JS pages fully render during the FIRST scrape — re-scraping raises the
+# odds of tripping bot walls again). Each page gets up to this much browser
+# time; the leftover-budget share logic on top governs the tail.
 PAGE_WALL_FLOOR = max(
-    25.0, min(150.0, float(os.environ.get("GREYSEARCH_PAGE_WALL_S", "") or 60)))
+    25.0, min(300.0, float(os.environ.get("GREYSEARCH_PAGE_WALL_S", "") or 180)))
+
+_GREYSEARCH_PROGRESS_PATH = os.path.join(
+    os.path.expanduser("~"), ".local", "state", "greysearch-progress.json")
+
+
+def _progress_write(stage: str, data: dict) -> None:
+    """Run progress to one file the conky side-panel reads (owner order
+    2026-12-07: a visible percentage while a deep run works, so nobody has
+    to guess what a lane is doing). Never raises, never load-bearing: a
+    stale file simply reads as idle on the panel."""
+    try:
+        now = time.time()
+        try:
+            prev = json.load(open(_GREYSEARCH_PROGRESS_PATH))
+        except Exception:
+            prev = {}
+        total = int(data.get("pool") or data.get("of")
+                    or prev.get("total") or 0)
+        done = int(prev.get("done") or 0)
+        if stage == "scraped" and isinstance(data.get("n"), int):
+            if done < data["n"]:
+                done = int(data["n"])
+        if stage == "judged" and isinstance(data.get("judged_so_far"), int):
+            done = max(done, int(data["judged_so_far"]))
+        if stage == "done":
+            done = max(done, total)
+        total = max(total, int(prev.get("total") or 0), done)
+        if stage == "searching":
+            pct = 3
+        elif stage == "search_done":
+            pct = 10
+        elif stage == "done":
+            pct = 100
+        elif total:
+            pct = min(97, round(10 + 80.0 * done / float(total)))
+        else:
+            pct = max(int(prev.get("pct") or 0), 12)
+        payload = {"ts": round(now), "stage": stage, "pct": pct,
+                   "done": done, "total": total,
+                   "url": str(data.get("url") or "")[-90:]}
+        os.makedirs(os.path.dirname(_GREYSEARCH_PROGRESS_PATH), exist_ok=True)
+        tmp = _GREYSEARCH_PROGRESS_PATH + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, _GREYSEARCH_PROGRESS_PATH)
+    except Exception:
+        pass
 HTTP_FALLBACK_TIMEOUT_S = 25.0
 HTTP_FALLBACK_GAP_S = 3.0
 _HTTP_FALLBACK_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1066,7 +1117,7 @@ class ResearchScraperBridge:
                       enable_semantic_judge: bool = True,
                       min_accept_score: int = _relevance.ACCEPT_SCORE,
                       progress_cb: Optional[Any] = None,
-                      scrape_wall_s: int = 100,
+                      scrape_wall_s: int = 600,
                       engines: Optional[List[str]] = None,
                       slot: str = "",
                       search_proxy: Optional[str] = None,
@@ -1079,6 +1130,7 @@ class ResearchScraperBridge:
         def _emit(stage: str, data: Optional[Dict[str, Any]] = None) -> None:
             """Portal/progress hook: never load-bearing, never raises."""
             _hb_touch()
+            _progress_write(stage, dict(data or {}))
             if progress_cb is None:
                 return
             try:
