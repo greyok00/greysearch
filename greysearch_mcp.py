@@ -301,7 +301,10 @@ TOOLS = [
             "failed or was skipped; they never pretend to be complete. "
             "Provide url INSTEAD of query to scrape ONE known page "
             "synchronously and fast. scrape_all=false = ranked search "
-            "results only (no scraping, no guide)."
+            "results only (no scraping, no guide). EVERY run carries focus "
+            "(info/rag/guide/all): if the user has not named a focus this "
+            "session, ASK them which one they want for this run ('toggle "
+            "all' = all)."
         ),
         "inputSchema": {
             "type": "object",
@@ -333,6 +336,8 @@ TOOLS = [
                             "description": "Optional 'task-N' (any number) or bare 'N': pin a browser lane; a number not in the map creates a new lane with its own port and profile. Omitted = AUTO-ASSIGN a conflict-free lane (a brand-new lane is spawned when all lanes are busy): slots owned by another live client are never taken."},
                 "pinned_sources": {"type": "array", "items": {"type": "string"},
                                    "description": "Exact primary-domain URLs fetched FIRST (ranked ahead of search); each contributes its top same-site topical links to the pool. Use when general search drifts off-topic."},
+                "focus": {"type": "string", "enum": ["info", "rag", "guide", "all"],
+                          "description": "Run focus. ASK THE USER per run when they have not said one ('toggle all' = all). info (default) = deep scrape, evidence only: NO Master Guide, NO report site. rag = info + the accepted pages ingested into the configured knowledge store (env GREYSEARCH_RAG_STORE; skipped with a note when unset) so they stay searchable. guide = the full Master Guide + report site (legacy shape). all = rag + guide."},
             },
             "required": [],
         },
@@ -771,6 +776,91 @@ def _execute_deep(query: str, categories: Optional[List[str]],
         result["ladder_lane"] = (str(fill.get("ladder_source") or "")
                                  if isinstance(fill.get("ladder_source", ""), str) else "")
         _refresh_run_report(result)
+    return result
+
+_FOCUSES = {"info", "rag", "guide", "all"}
+
+def _rag_ingest(query: str, result: dict) -> dict:
+    """FOCUS=rag (owner 2026-12-06): feed the run's accepted pages into the
+    configured knowledge store. GREYSEARCH_RAG_STORE names the store's db
+    dir; the pack/chunk/dedup module sits one level above it and is loaded
+    from there (no path is hardcoded into this repo). Verbatim chunks,
+    deduped by content hash and URL. The encoder stays None: records land
+    keyword-searchable; a later store rebuild closes the embedding gap.
+    Without GREYSEARCH_RAG_STORE the ingest is skipped and reported."""
+    store = os.environ.get("GREYSEARCH_RAG_STORE", "").strip()
+    if not store:
+        return {"skipped": "GREYSEARCH_RAG_STORE not set"}
+    storep = Path(store)
+    mod_dir = next((str(p) for p in (storep.parent, storep.parent.parent,
+                                     storep.parent.parent.parent)
+                    if (p / "kbcore.py").exists()), None)
+    if not mod_dir:
+        return {"db": store, "skipped": "no pack module found above the store dir"}
+    if mod_dir not in sys.path:
+        sys.path.insert(0, mod_dir)
+    try:
+        import kbcore as _kc
+    except Exception as _ke:
+        return {"db": store,
+                "skipped": f"store module unavailable: {type(_ke).__name__}"}
+    if not (hasattr(_kc, "init_db") and hasattr(_kc, "add_records")
+            and hasattr(_kc, "records_from") and hasattr(_kc, "pack_rows")):
+        return {"db": store, "skipped": "store module lacks the pack API"}
+    dbp = storep.resolve()
+    _kc.init_db(dbp, note=f"greysearch runs: {query[:80]}")
+    before = len(_kc.pack_rows(dbp))
+    records, tiny = [], 0
+    for p in (result.get("pages_fetched") or []):
+        if not isinstance(p, dict):
+            continue
+        clean = p.get("clean") or {}
+        body = str(clean.get("body_text") or p.get("text") or "")
+        if len(body) < 400:
+            tiny += 1
+            continue
+        title = str(p.get("title") or clean.get("title") or query)[:120]
+        url = str(p.get("url") or clean.get("final_url") or "")[:500]
+        base = {"t": title, "u": url,
+                "domain": str(p.get("domain") or clean.get("domain") or "")[:120],
+                "q": query[:200]}
+        records += _kc.records_from(body, base)
+    added = _kc.add_records(dbp, records, None, src="web") if records else []
+    after = len(_kc.pack_rows(dbp))
+    return {"db": store, "records_before": before,
+            "records_after": after, "records_added_total": len(added),
+            "chunks": len(records), "tiny_pages_skipped": tiny}
+
+def _post_run_passes(result: dict, query: str, write_path: Path,
+                     tier: str = "", run_id: str = "",
+                     focus: str = "info") -> dict:
+    """FOCUS pipeline (owner 2026-12-06). guide = the legacy Master Guide +
+    report site. info/rag skip both (the owner does not need guides by
+    default): evidence stays in the run record, the curation JSON and the
+    run report. rag additionally ingests the accepted pages into the
+    knowledge base so the run persists as searchable memory."""
+    result["focus"] = focus
+    if focus in ("guide", "all"):
+        result = _attach_guide(result, query, write_path, tier=tier,
+                               run_id=run_id)
+    else:
+        try:
+            cp = _write_curation(result, query, write_path)
+            if cp:
+                result["curation_path"] = str(cp)
+        except Exception as ce:
+            result.setdefault("warnings", []).append(
+                f"curation write failed: {str(ce)[:140]}")
+        try:
+            _refresh_run_report(result)
+        except Exception:
+            pass
+        if focus in ("rag", "all"):
+            try:
+                result["rag_ingest"] = _rag_ingest(query, result)
+            except Exception as rin:
+                result.setdefault("warnings", []).append(
+                    f"rag ingest failed: {str(rin)[:200]}")
     return result
 
 _CORPUS_GLOBS = (
@@ -1252,7 +1342,8 @@ def _guarded_url_scrape(url: str, slot: str = ""):
 
 def _inline_deep(query: str, categories, max_results: int, budget: float,
                  write_path: Path, slot_note: str, pinned=None,
-                 search_proxy=None, tier: str = "", slot: str = ""):
+                 search_proxy=None, tier: str = "", slot: str = "",
+                 focus: str = "info"):
     """background=false deep run, still on the dispatcher thread."""
     if slot_note:
         import re as _re_t
@@ -1266,7 +1357,7 @@ def _inline_deep(query: str, categories, max_results: int, budget: float,
     finally:
         if _mark:
             _mark()
-    return _attach_guide(result, query, write_path, tier=tier)
+    return _post_run_passes(result, query, write_path, tier=tier, focus=focus)
 
 _TASK_RE = re.compile(r"^(?:task-)?([1-9][0-9]{0,3})$", re.IGNORECASE)
 
@@ -1588,9 +1679,11 @@ def _slot_map() -> Dict[str, dict]:
 def _deep_worker(run_id: str, query: str, categories: Optional[List[str]],
                  max_results: int, budget: float, write_path: Path,
                  slot_note: str, pinned=None, search_proxy=None,
-                 tier: str = "", slot: str = "") -> None:
+                 tier: str = "", slot: str = "",
+                 focus: str = "info") -> None:
     started = time.time()
-    _set_run(run_id, search_proxy=str(search_proxy or "off"), slot=slot)
+    _set_run(run_id, search_proxy=str(search_proxy or "off"), slot=slot,
+             focus=focus)
     # no-busy-lanes (owner order 2026-12-03): no process-wide lock and no
     # refusal. The run owns its bound lane; the mark only tells the NEXT
     # binder in this process to take another lane.
@@ -1623,11 +1716,13 @@ def _deep_worker(run_id: str, query: str, categories: Optional[List[str]],
             return
         finally:
             _watch.shutdown(wait=False)
-        result = _attach_guide(result, query, write_path, tier=tier,
-                                run_id=run_id)
+        result = _post_run_passes(result, query, write_path, tier=tier,
+                                  run_id=run_id, focus=focus)
         guide = result.get("master_guide") or {}
         fill = result.get("fill_lane") or {}
         rr = result.get("run_report") or {}
+        _rag = result.get("rag_ingest") if isinstance(
+            result.get("rag_ingest"), dict) else None
         _set_run(run_id, status="done",
                  elapsed_s=round(time.time() - started, 1),
                  pages_ok=len(result.get("pages_fetched", [])),
@@ -1650,6 +1745,7 @@ def _deep_worker(run_id: str, query: str, categories: Optional[List[str]],
                                "written": guide.get("written")},
                  preview=(guide.get("preview") or "")[:_GUIDE_PREVIEW],
                  site=result.get("site", {}),
+                 rag=(_rag if focus in ("rag", "all") else None),
                  skip_sample=[str((s.get("reason") if isinstance(s, dict) else s) or "")[:120]
                               for s in (rr.get("skipped_pages")
                                         or result.get("skipped_pages") or [])[:5]],
@@ -1695,6 +1791,10 @@ def dispatch(name: str, args: dict) -> dict:
         url = str(args.get("url") or "").strip()
         query = str(args.get("query") or "").strip()
         keep_raw = bool(args.get("keep_raw_html", False))
+        focus = str(args.get("focus") or "info").strip().lower()
+        if focus not in _FOCUSES:
+            return {"ok": False, "error": f"bad focus {focus!r}: "
+                                          "use info|rag|guide|all"}
 
         if url:
             # NO BUSY REFUSAL (owner order 2026-12-03 "there's no lane to be
@@ -1778,6 +1878,7 @@ def dispatch(name: str, args: dict) -> dict:
                                 search_proxy=proxy_name)
             return _redacted({"mode": "search-only (scrape_all=false)",
                               "search_proxy": proxy_name or "off",
+                              "focus": focus,
                               **({"auto_mode": _mode_note} if _mode_note
                                  else {}),
                               **r})
@@ -1807,7 +1908,7 @@ def dispatch(name: str, args: dict) -> dict:
             fut = _BROWSER_EXEC.submit(_inline_deep, query, categories,
                                        max_results, budget, write_path,
                                        slot_note, pinned, proxy_name, _TIER,
-                                       tid)
+                                       tid, focus)
             try:
                 result = fut.result(timeout=float(budget) + 90)
             except _FutTimeout:
@@ -1823,11 +1924,12 @@ def dispatch(name: str, args: dict) -> dict:
                  started_ts=time.time(),
                  started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                  guide_path=str(write_path), slot=slot_note,
-                 search_proxy=proxy_name or "")
+                 search_proxy=proxy_name or "", focus=focus)
         _BROWSER_EXEC.submit(_deep_worker, run_id, query, categories,
                              max_results, budget, write_path, slot_note,
-                             pinned, proxy_name, _TIER)
+                             pinned, proxy_name, _TIER, focus)
         resp = {"ok": True, "run_id": run_id, "status": "running",
+                "focus": focus,
                 "started_at": _RUNS[run_id]["started_at"],
                 "guide_path": str(write_path),
                 "search_proxy": proxy_name or "off",
