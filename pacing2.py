@@ -23,6 +23,7 @@ import random
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 
 DEFAULT_MIN_GAP = 0.8
 DEFAULT_MAX_GAP = 3.5
@@ -68,8 +69,25 @@ class Humanizer:
         conn.execute("PRAGMA busy_timeout=15000;")
         return conn
 
+    @contextmanager
+    def _conn(self):
+        """RAII variant: sqlite3 Connection's own context manager commits on
+        exit but does NOT close the file descriptor — every `with connect()`
+        leaked one. This always closes, rolling back any open transaction
+        first (audit fix 2026-12-06: 160 fds leaked across 60 paced calls)."""
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            conn.close()
+
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with self._conn() as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS rate_buckets (
@@ -150,7 +168,7 @@ class Humanizer:
         time.sleep(slept)
         # Cooldown + ledger bookkeeping happens AFTER the rest, so no sleep
         # ever happens while another process waits on the BEGIN IMMEDIATE lock.
-        with self._connect() as conn:
+        with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._refill_row(conn, engine)
             conn.execute("UPDATE rate_buckets SET cooldown_until = ? "
@@ -170,7 +188,7 @@ class Humanizer:
         """A 429/403 arrived: exponential backoff for this engine. Returns
         the seconds the next request must wait. The counter decays after
         two clean human_delay gaps."""
-        with self._connect() as conn:
+        with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT count FROM backoff_counts WHERE engine = ?",
@@ -190,7 +208,7 @@ class Humanizer:
             return round(wait, 2)
 
     def on_success(self, engine: str) -> None:
-        with self._connect() as conn:
+        with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT count FROM backoff_counts WHERE engine = ?",
@@ -223,7 +241,7 @@ class Humanizer:
 
     def _as_dict(self) -> dict:
         buckets, backoff, ledger = {}, {}, []
-        with self._connect() as conn:
+        with self._conn() as conn:
             for k, tok, last, cool in conn.execute(
                     "SELECT bucket_key, tokens, last_ts, cooldown_until "
                     "FROM rate_buckets"):
@@ -239,7 +257,7 @@ class Humanizer:
                 "backoff": backoff, "ledger": ledger}
 
     def ledger_records(self, last: int = 40) -> list:
-        with self._connect() as conn:
+        with self._conn() as conn:
             rows = conn.execute(
                 "SELECT ts, engine, domain, gap, cooldown_wait FROM pace_ledger "
                 "ORDER BY ts DESC LIMIT ?", (int(last),)).fetchall()
