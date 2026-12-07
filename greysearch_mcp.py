@@ -1740,7 +1740,12 @@ def _deep_worker(run_id: str, query: str, categories: Optional[List[str]],
                             "candidate_count": rr.get("candidate_count", 0),
                             "judge_ran": result.get("judge_ran", False)},
                  run_report_path=result.get("run_report_path"),
-                 master_guide={"path": str(write_path),
+                 guide_path=str(guide.get("path")) if guide.get("written")
+                            else str(result.get("curation_path") or ""),
+                 master_guide={"path": str(guide.get("path"))
+                                        if guide.get("written")
+                                        else str(result.get("curation_path")
+                                                or ""),
                                "chars": guide.get("chars"),
                                "written": guide.get("written")},
                  preview=(guide.get("preview") or "")[:_GUIDE_PREVIEW],
