@@ -626,7 +626,14 @@ def _dedupe_skipped(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 # retried ONCE through a lightweight HTTP fetch that runs the SAME
 # clean/gate pipeline; only a wall to the browser followed by a failed
 # HTTP attempt rejects the page, and both attempts are named.
-HTTP_FALLBACK_CAP = 5
+HTTP_FALLBACK_CAP = int(os.environ.get(
+    "GREYSEARCH_HTTP_FALLBACK_CAP", "") or 8)
+# per-page scrape floor (owner order 2026-12-07: the 25s fail-fast floor was
+# too small for today's JS-heavy listing pages, which render their content
+# after load): each page now gets up to this much browser time, and the
+# leftover-budget share logic on top is unchanged.
+PAGE_WALL_FLOOR = max(
+    25.0, min(150.0, float(os.environ.get("GREYSEARCH_PAGE_WALL_S", "") or 60)))
 HTTP_FALLBACK_TIMEOUT_S = 25.0
 HTTP_FALLBACK_GAP_S = 3.0
 _HTTP_FALLBACK_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -1059,7 +1066,7 @@ class ResearchScraperBridge:
                       enable_semantic_judge: bool = True,
                       min_accept_score: int = _relevance.ACCEPT_SCORE,
                       progress_cb: Optional[Any] = None,
-                      scrape_wall_s: int = 45,
+                      scrape_wall_s: int = 100,
                       engines: Optional[List[str]] = None,
                       slot: str = "",
                       search_proxy: Optional[str] = None,
@@ -1863,12 +1870,13 @@ class ResearchScraperBridge:
                 # 2026-11-25 proxy-on clamp, 2026-11-30 60s-floor starvation)
                 _scrape_rem = max(1.0, scrape_deadline - time.time())
                 _fair = _scrape_rem / max(1, len(ordered) - _pool_idx)
-                # FAIL-FAST (owner fix wave 2026-11-30): the 60s floor meant
-                # N pages x >=60s could never fit report tiers; 25s now, and
-                # slow pages fall to the HTTP fallback wave instead of
-                # eating the queue.
+                # FAIL-FAST (owner fix wave 2026-11-30), REVERSED in part
+                # 12-07 (owner: the 25s floor starves JS-heavy pages; walls
+                # go back up, deadline-sharing still governs the tail):
+                # every page earns at least PAGE_WALL_FLOOR of browser time
+                # while budget remains, then falls to the fallback wave.
                 _page_wall = min(scrape_wall_s, _scrape_rem,
-                                 max(25.0, _fair))
+                                 max(PAGE_WALL_FLOOR, _fair))
                 scrape_result = _wall_fut.result(timeout=_page_wall)
             except Exception as _wall_err:
                 is_timeout = "timed out" in str(_wall_err) or \
@@ -2099,7 +2107,8 @@ class ResearchScraperBridge:
                     _sw_fut = _sw_pool.submit(self.research_scrape, _u,
                                               mode=proxy_res)
                     _res2 = _sw_fut.result(timeout=min(
-                        25.0, max(5.0, scrape_deadline - time.time())))
+                        PAGE_WALL_FLOOR,
+                        max(5.0, scrape_deadline - time.time())))
                 except Exception as _sw_err:
                     _res2 = {"ok": False, "url": _u,
                              "error": "second-chance scrape failed: "
