@@ -59,13 +59,17 @@ def catalog(base_url: str) -> Dict[str, List[str]]:
         _catalog[base_url] = (time.time(), out)
     return out
 
-def _candidates(base_url: str, category: str, query: str) -> List[str]:
+_HOME = re.compile(r"^(360search|acfun|baidu|bilibili|iqiyi|quark|sogou|naver|niconico|seznam|vuhuv|gmx|fireball|yandex music)\b")
+
+
+def _candidates(base_url: str, category: str, query: str, language: str = "") -> List[str]:
+    """Engines of the category. Ones that answer in one language only are asked when the question or language= is foreign."""
     category = category or "general"
     names = catalog(base_url).get(category, [])
+    foreign = bool(re.search(r"[^\x00-\u024f\u2000-\u20cf]", query)) or (language or "en")[:2].lower() != "en"
     if category in ("general", "news"):
-        foreign = bool(re.search(r"[^\x00-\u024f\u2000-\u20cf]", query))
-        names = [n for n in names if n not in _NOT_WEB and (foreign or n not in _LOCAL_LANGUAGE)]
-    return names
+        names = [n for n in names if n not in _NOT_WEB]
+    return names if foreign else [n for n in names if n not in _LOCAL_LANGUAGE and not _HOME.match(n)]
 
 def _gap(name: str) -> float:
     return random.uniform(*(API_GAP if name in _API else INSTANCE_GAP if name.startswith("http") else WEB_GAP))
@@ -88,9 +92,9 @@ def _take(conn, names: List[str], count: int, best: List[str], now: float) -> Tu
     return hand, soonest
 
 def deal(base_url: str, category: str = "general", query: str = "", names: Iterable[str] = (), count: int = HAND,
-         enough: int = 2, max_wait: float = MAX_WAIT) -> List[str]:
+         enough: int = 2, max_wait: float = MAX_WAIT, language: str = "") -> List[str]:
     """A hand of rested engines, reserved for the caller."""
-    wanted = list(names) or _candidates(base_url, category, query)
+    wanted = list(names) or _candidates(base_url, category, query, language)
     if not wanted:
         return []
     enough = min(enough, len(wanted))
@@ -175,12 +179,12 @@ def stats(names: Optional[Iterable[str]] = None) -> Dict[str, Dict[str, Any]]:
             for n, until, good, bad, why, seen in rows if wanted is None or n in wanted}
 
 def search(base_url: str, query: str, category: str = "general", names: Iterable[str] = (), count: int = HAND,
-           timeout: float = 30.0, max_wait: float = MAX_WAIT) -> Tuple[List[dict], List[str]]:
+           timeout: float = 30.0, max_wait: float = MAX_WAIT, language: str = "") -> Tuple[List[dict], List[str]]:
     """One paced search on the local SearXNG."""
-    hand = deal(base_url, category, query, names, count, max_wait=max_wait)
+    hand = deal(base_url, category, query, names, count, max_wait=max_wait, language=language)
     if not hand:
         return [], []
-    params = {"q": query, "format": "json", "engines": ",".join(hand)}
+    params = {"q": query, "format": "json", "engines": ",".join(hand), **({"language": language} if language else {})}
     try:
         with urllib.request.urlopen(f"{base_url.rstrip('/')}/search?" + urllib.parse.urlencode(params), timeout=timeout) as r:
             data = json.load(r)

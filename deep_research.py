@@ -12,7 +12,10 @@ from typing import Any, Callable, Dict, List, Optional
 
 import direct_engines
 import engine_rota
+import library
 import store
+import translate
+import wiki
 from page_reader import Gaps, canonical, domain, read_page, read_pages, same, site
 from ranking import STOP, Judge, flat, is_prose, rank, scaled, short_query, tokens
 
@@ -63,7 +66,8 @@ def search(jobs: List[tuple], asked: Optional[Counter] = None) -> Dict[int, Dict
     found: Dict[int, Dict[str, dict]] = defaultdict(dict)
 
     def one(job: tuple) -> tuple:
-        qi, query, category, names = job
+        qi, query, category, names, *more = job
+        language = more[0] if more else ""
         if category == "reference":
             return qi, direct_engines.reference(query, bool(_CODE.search(query)))
         if category == "instances":
@@ -76,7 +80,7 @@ def search(jobs: List[tuple], asked: Optional[Counter] = None) -> Dict[int, Dict
             if asked is not None:
                 asked.update(hand)
             return qi, rows
-        rows, hand = engine_rota.search(direct_engines.local_url(), query, category, names)
+        rows, hand = engine_rota.search(direct_engines.local_url(), query, category, names, language=language)
         if asked is not None:
             asked.update(hand)
         return qi, rows
@@ -313,10 +317,147 @@ class Thread:
         self.pages.append({"n": n, **row})
         self.urls.add(same(page["url"]))
 
+    def remember(self, question: str, asks: List[str]) -> None:
+        with store.db() as conn:
+            conn.execute("INSERT OR REPLACE INTO threads VALUES (?, ?, ?, ?)", (self.id, question, json.dumps(asks), time.time()))
+
+    def asked(self) -> tuple:
+        with store.db() as conn:
+            row = conn.execute("SELECT question, asks FROM threads WHERE thread = ?", (self.id,)).fetchone()
+        return (row[0], json.loads(row[1])) if row else ("", [])
+
+
+WANTS = ("answer", "wiki", "pdf", "rag")
+
+
+def wants(value: Any) -> List[str]:
+    """What to give back: the answer, a wiki article, the pages kept in a library, or several of these."""
+    said = re.findall(r"[a-z]+", (" ".join(map(str, value)) if isinstance(value, (list, tuple, set)) else str(value or "")).lower())
+    names = {"all": WANTS, "both": WANTS, "library": ("rag",), "keep": ("rag",), "ingest": ("rag",), "article": ("wiki",), "guide": ("pdf",),
+             "direct": ("answer",), "results": ("answer",)}
+    out = [w for word in said for w in names.get(word, (word,)) if w in WANTS]
+    return list(dict.fromkeys(out)) or ["answer"]
+
+
+def _result(question: str, found: List[dict], memory: Thread, **counts: Any) -> dict:
+    return {"ok": any(f["passages"] for f in found), "thread": memory.id, "question": question, **counts,
+            "sites": len({site(p["url"]) for p in memory.pages}),
+            "used": sorted({p["n"] for f in found for p in f["all"]}),
+            "answer": [{"question": f["question"], "sites": f["sites"],
+                        "statements": [{"text": a["text"], "sources": sorted(a["cites"]), "sites": len(a["sites"])} for a in f["answer"]]}
+                       for f in found],
+            "sources": [{k: p[k] for k in ("n", "url", "title", "date")} for p in memory.pages],
+            "thin": [f["question"] for f in found if f["sites"] < STRONG_SITES], "leads": leads([f["question"] for f in found], found)}
+
+
+def _deliver(result: dict, found: List[dict], memory: Thread, want: Any, db: str, max_chars: int) -> dict:
+    """The answer is always worked out; a wiki article and a place in the library are made only when asked for."""
+    want, extra = wants(want), []
+    for f in found:
+        for a in f["answer"] if f.get("language") else ():
+            a["english"] = translate.to(a["text"], "en", f["language"])
+        if f.get("language"):
+            f["question"] = f"{f['of']} ({translate.name(f['language'])} sources: {f['question']})"
+    result["answer"] = [{"question": f["question"], "sites": f["sites"], "statements": [
+        {"text": a["text"], "sources": sorted(a["cites"]), "sites": len(a["sites"]), **({"english": a["english"]} if a.get("english") else {})}
+        for a in f["answer"]]} for f in found]
+    if {"wiki", "pdf"} & set(want) and result["ok"]:
+        text = wiki.article(result, found, memory.pages)
+        saved = wiki.save(text, result["question"])
+        result["wiki"] = {"path": str(saved), "characters": len(text)}
+        extra.append(f"WIKI ARTICLE: {saved} ({len(text)} characters)")
+        if "pdf" in want:
+            try:
+                result["pdf"] = {"path": str(wiki.pdf(saved))}
+                extra.append(f"PDF GUIDE: {result['pdf']['path']}")
+            except Exception as e:
+                extra.append(f"PDF GUIDE: not made, {type(e).__name__}: {flat(e, 160)}")
+        extra.append(BRIEF)
+    if "rag" in want and result["ok"]:
+        result["rag"] = kept = library.keep(memory.id, result["used"], db)
+        extra.append(f"LIBRARY {db}: {kept['records_added']} records added from {len(kept['admitted'])} pages "
+                     f"({kept['records_before']} before, {kept['records_after']} now), {len(kept['rejected'])} pages turned down"
+                     if kept["ok"] else f"LIBRARY: nothing kept, {kept['why']}")
+    if not result["ok"] and set(want) - {"answer"}:
+        extra.append("Nothing was found, so no wiki article was written and nothing was kept.")
+    text = _write_up(result, found, memory, max_chars)
+    if "answer" not in want and result["ok"]:
+        text = f"QUESTION: {result['question']}\n\n" + text[text.index("\nSOURCES\n") + 1:]
+    result["report_text"] = "\n".join(extra + ["", text]) if extra else text
+    return result
+
+
+_CLAIM = re.compile(r"(?<=[.!?\]\"”)])\s+(?=[A-Z0-9\"“(])")
+BRIEF = ("For flowing prose in place of quotes, the model that asked writes it: use only what the sources above say, put the source "
+         "number [n] after every sentence, and send the text back as article= with this thread=. Each cited sentence is then looked up "
+         "in its source, and the article is saved only when all of them are found.")
+
+
+def written(thread: str, text: str, output: Any = ("wiki",)) -> dict:
+    """An article written by whoever asked, checked sentence by sentence against the thread's pages before it is saved."""
+    memory = Thread(thread, "")
+    if not thread or not memory.pages:
+        return {"ok": False, "report_text": f"No research thread called {thread!r}."}
+    text = re.split(r"(?m)^##+\s*(References|Sources)\s*$", text.strip())[0].rstrip()
+    prose = [re.sub(r"^(?:[-*•]|\d{1,2}[.)])\s+", "", line.strip()) for line in text.splitlines() if line.strip() and not line.startswith("#")]
+    sentences = [s.strip() for line in prose for s in _CLAIM.split(line) if s.strip()]
+    claims = [s for s in sentences if re.search(r"\[\d+\]", s)]
+    bare = [s for s in sentences if not re.search(r"\[\d+\]", s) and len(s.split()) >= 8 and not s.startswith("*")]
+    if not claims:
+        return {"ok": False, "report_text": "No sentence in the article carries a source number like [3], so nothing could be checked. Nothing saved."}
+    wrong: List[str] = []
+    for i in range(0, len(claims), 40):
+        lines = verify(claims[i:i + 40], memory.id)["report_text"].split("\n")[2:-2]
+        for k, line in enumerate(lines):
+            if line and not line.startswith(("   ", "PASSAGE FOUND", "NUMBER IS ELSEWHERE")):
+                wrong += [line, *(lines[k + 1:k + 2] if lines[k + 1:k + 2] and lines[k + 1].startswith("   ") else [])]
+    head = [f"ARTICLE CHECK in {memory.id}: {len(claims)} cited sentences, {len(claims) - len([w for w in wrong if not w.startswith('   ')])} "
+            f"found in their sources, {len(bare)} sentences without a source number."]
+    if wrong:
+        return {"ok": False, "report_text": "\n".join(head + ["", "NOT SAVED. These sentences were not found in the source they name:", *wrong, "",
+                                                             "Fix or drop them, then send the article again."])}
+    cited = {int(n) for n in re.findall(r"\[(\d+)\]", text)}
+    title = next((line[2:].strip() for line in text.splitlines() if line.startswith("# ")), "") or memory.asked()[0] or memory.id
+    if not text.startswith("# "):
+        text = f"# {wiki.heading(title)}\n\n{text}"
+    note = (f"*Written by the model that ran this research, then checked by Grey Search: each of the {len(claims)} cited sentences was found "
+            f"in the page it names. {len(bare)} sentences carry no source number. Research thread: {memory.id}.*")
+    text = "\n".join([text, "", note, "", "## References", "", *wiki.references(memory.pages, cited)]) + "\n"
+    saved = wiki.save(text, title)
+    result = {"ok": True, "thread": memory.id, "wiki": {"path": str(saved), "characters": len(text)}}
+    head.append(f"WIKI ARTICLE: {saved} ({len(text)} characters)")
+    if "pdf" in wants(output):
+        try:
+            result["pdf"] = {"path": str(wiki.pdf(saved))}
+            head.append(f"PDF GUIDE: {result['pdf']['path']}")
+        except Exception as e:
+            head.append(f"PDF GUIDE: not made, {type(e).__name__}: {flat(e, 160)}")
+    if bare:
+        head += ["", "Without a source number, so not checked:", *(f"- {flat(s, 200)}" for s in bare[:12])]
+    return {**result, "report_text": "\n".join(head)}
+
+
+def from_thread(thread: str, output: Any = ("wiki",), db: str = "", question: str = "", questions: Optional[List[str]] = None,
+                max_chars: int = 22_000) -> dict:
+    """Earlier research again, without searching: for a wiki article or the library after the answer was seen."""
+    started = time.monotonic()
+    memory = Thread(thread, "")
+    if not thread or not memory.pages:
+        return {"ok": False, "error": f"no research thread called {thread!r}", "report_text": f"No research thread called {thread!r}."}
+    was, were = memory.asked()
+    asks = [q for q in dict.fromkeys(flat(q, 400) for q in (questions or [])) if q][:MAX_QUESTIONS] or were or [flat(question or was, 400)]
+    question = flat(question or was, 600) or asks[0]
+    judge = Judge()
+    per = max(3, min(9, int(max_chars * 0.72 / 760 / len(asks))))
+    found = [evidence(q, memory.pages, judge, per) for q in asks]
+    result = _result(question, found, memory, mode="thread", rounds=0, searches=0, engines=[], pages_read=0,
+                     pages_before=len(memory.pages), elapsed_s=round(time.monotonic() - started), failed=[])
+    return _deliver(result, found, memory, output, db, max_chars)
+
 def research(question: str, questions: Optional[List[str]] = None, *, thread: str = "", rounds: int = 3,
              max_pages: int = 40, max_seconds: float = 300, include: Optional[List[str]] = None, max_chars: int = 22_000,
              progress: Optional[Callable[[str, dict], None]] = None,
-             pinned: Optional[List[str]] = None, quick: bool = False) -> dict:
+             pinned: Optional[List[str]] = None, quick: bool = False, output: Any = ("answer",), db: str = "", language: str = "") -> dict:
     """quick answers one question from about ten pages; otherwise rounds of searching and reading go on until evidence is strong."""
     started = time.monotonic()
     store.forget_old()
@@ -325,6 +466,13 @@ def research(question: str, questions: Optional[List[str]] = None, *, thread: st
     end = started + max(30.0, float(max_seconds))
     asks = [q for q in dict.fromkeys(flat(q, 400) for q in (questions or [])) if q][:MAX_QUESTIONS] or [flat(question, 400)]
     question = flat(question, 600) or asks[0]
+    language, abroad = (language or "")[:2].lower(), {}
+    if language and language != "en":
+        for ask in asks[:MAX_QUESTIONS // 2]:
+            said = translate.to(ask, language, "en")
+            if said and said != ask:
+                abroad[said] = ask
+        asks += list(abroad)
     memory, judge, gaps = Thread(thread, question), Judge(), Gaps()
     earlier = len(memory.pages)
     tried, taken, engines_asked = set(memory.urls), Counter(), Counter()
@@ -332,7 +480,6 @@ def research(question: str, questions: Optional[List[str]] = None, *, thread: st
     queries: List[tuple] = []
     hits: Dict[int, Dict[str, dict]] = defaultdict(dict)
     found: List[dict] = []
-    names: List[str] = []
     done = 0
     for turn in range(max(1, min(int(rounds), 5))):
         left = end - time.monotonic()
@@ -345,7 +492,8 @@ def research(question: str, questions: Optional[List[str]] = None, *, thread: st
         jobs = []
         for i in thin:
             if not turn:
-                jobs += [(i, *lane) for lane in _lanes(asks[i], include or [])]
+                jobs += [(i, *lane, language) if asks[i] in abroad and lane[1] == "general" else (i, *lane)
+                         for lane in _lanes(asks[i], include or [])]
                 continue
             asked = set(tokens(asks[i]))
             near = Counter(t for p in found[i]["all"][:6] for t in set(tokens(p["text"]))
@@ -396,22 +544,14 @@ def research(question: str, questions: Optional[List[str]] = None, *, thread: st
             tried.add(same(page["url"]))
             memory.add(page)
         per = max(3, min(9, int(max_chars * 0.72 / 760 / len(asks))))
-        found = [evidence(q, memory.pages, judge, per) for q in asks]
+        found = [{**evidence(q, memory.pages, judge, per), "of": abroad.get(q, ""), "language": language if q in abroad else ""}
+                 for q in asks]
         done = turn + 1
-    names = leads(asks, found)
-    result = {"ok": any(f["passages"] for f in found), "mode": "answer" if quick else "deep_research", "thread": memory.id,
-              "question": question, "rounds": done, "searches": len(queries), "engines": sorted(engines_asked),
-              "pages_read": len(memory.pages) - earlier, "pages_before": earlier,
-              "sites": len({site(p["url"]) for p in memory.pages}), "elapsed_s": round(time.monotonic() - started),
-              "used": sorted({p["n"] for f in found for p in f["all"]}),
-              "answer": [{"question": f["question"], "sites": f["sites"],
-                          "statements": [{"text": a["text"], "sources": sorted(a["cites"]), "sites": len(a["sites"])} for a in f["answer"]]}
-                         for f in found],
-              "sources": [{k: p[k] for k in ("n", "url", "title", "date")} for p in memory.pages],
-              "thin": [f["question"] for f in found if f["sites"] < STRONG_SITES], "leads": names,
-              "failed": [{"url": b["url"], "why": b["why"]} for b in failed]}
-    result["report_text"] = _write_up(result, found, memory, max_chars)
-    return result
+    result = _result(question, found, memory, mode="answer" if quick else "deep_research", rounds=done, searches=len(queries),
+                     engines=sorted(engines_asked), pages_read=len(memory.pages) - earlier, pages_before=earlier,
+                     elapsed_s=round(time.monotonic() - started), failed=[{"url": b["url"], "why": b["why"]} for b in failed])
+    memory.remember(question, asks)
+    return _deliver(result, found, memory, output, db, max_chars)
 
 def _quick_hits(asks: List[str], asked: Counter) -> Dict[int, Dict[str, dict]]:
     """The first good links: your SearXNG and the engines' pages together, a public server when those are not enough."""
@@ -454,7 +594,8 @@ def _write_up(result: dict, found: List[dict], memory: Thread, max_chars: int) -
         level = "strong" if f["sites"] >= STRONG_SITES else "thin" if f["sites"] else "none"
         for a in f["answer"]:
             told = f" ({len(a['sites'])} sites say this)" if len(a["sites"]) > 1 else ""
-            top.append(f"- {a['text']} {cite(sorted(a['cites'])[:5])}{told}")
+            top.append(f"- {a['text']} {cite(sorted(a['cites'])[:5])}{told}"
+                       + (f"\n  In English: {a['english']}" if a.get("english") else ""))
         for a, b in f["differ"]:
             top.append(f"- Sources disagree: {flat(a['text'], 220)} {cite([a['n']])} / {flat(b['text'], 220)} {cite([b['n']])}")
         top.append(f"Evidence: {level}, {f['sites']} separate sites." if f["passages"] else "Nothing found that answers this.")

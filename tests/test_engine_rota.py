@@ -47,3 +47,10 @@ def test_waits_for_the_next_free_engine():
     began = time.time()
     assert rota.deal("", names=["google"], count=1, max_wait=3) == ["google"]
     assert 0.3 < time.time() - began < 2
+
+
+def test_one_language_engines_wait_for_a_foreign_question(monkeypatch):
+    monkeypatch.setattr(rota, "catalog", lambda url: {"videos": ["bilibili", "sogou videos", "youtube", "vuhuv videos"]})
+    assert rota._candidates("u", "videos", "heat pump install") == ["youtube"]
+    assert len(rota._candidates("u", "videos", "heat pump install", "zh")) == 4
+    assert len(rota._candidates("u", "videos", "热泵热水器")) == 4

@@ -29,6 +29,8 @@ def db():
         conn.execute("""CREATE TABLE IF NOT EXISTS pages (thread TEXT NOT NULL, n INTEGER NOT NULL, url TEXT NOT NULL,
                         title TEXT NOT NULL, date TEXT NOT NULL, flags TEXT NOT NULL, text TEXT NOT NULL, at REAL NOT NULL,
                         PRIMARY KEY (thread, n))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS threads (thread TEXT PRIMARY KEY, question TEXT NOT NULL,
+                        asks TEXT NOT NULL, at REAL NOT NULL)""")
         conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.execute("COMMIT")
@@ -45,6 +47,7 @@ def forget_old() -> None:
     with db() as conn:
         gone = conn.execute("DELETE FROM pages WHERE thread IN (SELECT thread FROM pages GROUP BY thread HAVING MAX(at) < ?)",
                             (time.time() - KEEP_DAYS * 86400,)).rowcount
+        conn.execute("DELETE FROM threads WHERE thread NOT IN (SELECT thread FROM pages)")
     if gone:
         conn = sqlite3.connect(path(), timeout=20, isolation_level=None)
         try:

@@ -281,26 +281,31 @@ def reference(query: str, code: bool = False, limit: int = 5) -> List[dict]:
     return [{"url": u, "title": t, "content": s, "engine": "stackoverflow" if "stackoverflow" in u else "wikipedia",
              "engines": ["stackoverflow" if "stackoverflow" in u else "wikipedia"], "positions": [3 + i]} for i, (u, t, s) in enumerate(rows)]
 
-def _hands(base_url: str, query: str, category: str, enough: int, end: float) -> Tuple[List[dict], List[str]]:
+MEDIA = ("img_src", "thumbnail_src", "thumbnail", "resolution", "img_format", "filesize", "source", "iframe_src", "length",
+         "author", "authors", "publishedDate", "latitude", "longitude", "boundingbox", "address", "magnetlink", "seed",
+         "leech", "files", "doi", "pdf_url", "journal", "publisher", "isbn", "price", "views", "template")
+
+def _hands(base_url: str, query: str, category: str, enough: int, end: float, language: str = "") -> Tuple[List[dict], List[str]]:
     """Deal the local SearXNG fresh engines until enough rows fit the question."""
     rows: List[dict] = []
     asked: List[str] = []
     while time.monotonic() < end - 1 and len(rows) < enough:
-        got, hand = engine_rota.search(base_url, query, category, timeout=max(2.0, end - time.monotonic()), max_wait=0.5)
+        got, hand = engine_rota.search(base_url, query, category, timeout=max(2.0, end - time.monotonic()), max_wait=0.5,
+                                       language=language)
         if not hand:
             break
         asked += hand
         rows += [r for r in got if r.get("url") and engine_rota.on_topic(query, r)]
     return rows, asked
 
-def quick(query: str, limit: int = 12, category: str = "general", patience: float = 14.0) -> dict:
+def quick(query: str, limit: int = 12, category: str = "general", patience: float = 14.0, language: str = "") -> dict:
     """The local SearXNG and two engine pages side by side: links in seconds."""
     base_url = local_url()
     category, enough, end = category or "general", min(limit, 8), time.monotonic() + patience
     settle = end - patience / 2
     pool = ThreadPoolExecutor(2)
-    jobs = {pool.submit(_hands, base_url, query, category, enough, end): "local"}
-    if category == "general":
+    jobs = {pool.submit(_hands, base_url, query, category, enough, end, language): "local"}
+    if category == "general" and not language:
         jobs[pool.submit(search, query, limit, 2)] = "pages"
     lists, ladder, waiting = [], [], set(jobs)
     while waiting and time.monotonic() < end:
@@ -318,6 +323,9 @@ def quick(query: str, limit: int = 12, category: str = "general", patience: floa
         row = found.setdefault(r["url"].rstrip("/"), {"title": r.get("title") or "", "url": r["url"], "snippet": "", "names": set(), "place": 0.0})
         row["snippet"] = max(row["snippet"], r.get("content") or "", key=len)
         row["names"] |= {str(e) for e in r.get("engines") or [r.get("engine")] if e}
+        for key in MEDIA:
+            if r.get(key) not in (None, "", [], {}) and key not in row.setdefault("more", {}):
+                row["more"][key] = r[key]
         row["place"] += sum(1 / (5 + int(p)) for p in r.get("positions") or [10])
     rows = list(found.values())
     words = bm25([tokens(f"{r['title']} {r['title']} {r['snippet']}") for r in rows], tokens(query))
@@ -325,7 +333,7 @@ def quick(query: str, limit: int = 12, category: str = "general", patience: floa
     order = sorted(range(len(rows)), key=lambda i: -(words[i] / top + 2 * rows[i]["place"]))
     best = [rows[i] for i in order][:limit]
     return {"ok": len(best) >= min(limit, 5), "query": query, "category": category,
-            "results": [{"title": r["title"], "url": r["url"], "snippet": r["snippet"], "engine": ", ".join(sorted(r["names"]))} for r in best],
+            "results": [{"title": r["title"], "url": r["url"], "snippet": r["snippet"], "engine": ", ".join(sorted(r["names"])), **r.get("more", {})} for r in best],
             "ladder": ladder, "engines_tried": sorted({n for r in best for n in r["names"]})}
 
 __all__ = ["PAGES", "USUAL", "ask", "ask_instance", "instances", "named", "parse", "quick", "search"]
