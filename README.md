@@ -23,7 +23,7 @@ It asks many search engines, reads the pages, picks the sentences that answer yo
 
 Grey Search is a command and an [MCP](https://modelcontextprotocol.io) server, so you can use it yourself or give it to an AI agent.
 
-![A question answered on the command line](docs/images/greysearch-cli.png)
+![A question answered on the command line, with the passages shortened to fit](docs/images/greysearch-cli.png)
 
 Every reply has the same three parts:
 
@@ -41,14 +41,18 @@ Every reply has the same three parts:
 | One page read | Plain text of a web page or PDF | 2 to 10 seconds |
 | Only links | Ranked results from many engines, or from the ones you name | 2 to 40 seconds |
 
-Research can come back in four forms, and you choose each time. The answer is the usual one; the other two are made only when you ask.
+Research can come back in four forms, and you choose each time. The answer is the usual one; the other three are made only when you ask.
 
 | Form | What you get |
 |---|---|
 | **Answer** | The reply described above, on the screen or in the agent's hands |
 | **Wiki article** | A Markdown file laid out like an encyclopedia entry: a lead, a section for each smaller question, open questions, see also and numbered references. Every sentence is quoted from the page whose number stands beside it |
 | **PDF guide** | The wiki article printed as a document with page numbers, footnote numbers and a linked source list |
-| **Library** | The pages that answered are kept in a knowledge-ingestor library, where they stay searchable offline |
+| **Library** | The pages that answered are kept in a knowledge-ingestor library, where they stay searchable offline. This needs the separate program knowledge-ingestor, which is not published; the other three forms work without it |
+
+This is a PDF guide made from 18 pages on 17 sites, first page and source list:
+
+![First page and source list of a PDF guide about the cost of owning an electric car](docs/images/greysearch-guide.png)
 
 ## Install
 
