@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "greysearch"
-version = "1.1.0"
+version = "1.2.0"
 description = "Web research on your own machine: searches many engines, reads the pages and answers with sources. MCP server and command line, no API keys."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 license = "Apache-2.0"
 dynamic = ["dependencies"]
 keywords = ["research", "deep-research", "search", "mcp", "searxng", "local-first"]
@@ -17,10 +17,10 @@ classifiers = ["Operating System :: POSIX :: Linux", "Programming Language :: Py
 Homepage = "https://github.com/greyok00/greysearch"
 
 [project.scripts]
-greysearch = "greysearch_cli:main"
+greysearch = "greysearch_cli:run"
 
 [tool.setuptools]
-py-modules = ["deep_research", "direct_engines", "doctor", "engine_rota", "greysearch_cli", "greysearch_mcp", "library", "page_reader", "ranking", "social", "store", "translate", "wiki"]
+py-modules = ["agents", "deep_research", "direct_engines", "doctor", "engine_rota", "greysearch_cli", "greysearch_mcp", "library", "page_reader", "pdf_text", "ranking", "social", "store", "translate", "wiki"]
 
 [tool.setuptools.dynamic]
 dependencies = { file = ["requirements.txt"] }

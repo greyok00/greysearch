@@ -14,6 +14,7 @@ from typing import Any, List
 
 import engine_rota
 import store
+from page_reader import chromium
 from ranking import flat
 
 SITES = {
@@ -93,7 +94,7 @@ def _open(pw: Any, shown: bool, park: bool = False) -> Any:
     if shown and park and workspace() and shutil.which("xdotool"):
         threading.Thread(target=_park, args=(workspace(),), daemon=True).start()
     return pw.chromium.launch_persistent_context(
-        str(profile()), headless=not shown, executable_path=os.environ.get("GREYSEARCH_CHROMIUM") or shutil.which("chromium"),
+        str(profile()), headless=not shown, **chromium(pw),
         viewport={"width": 1280, "height": 900}, locale="en-US", args=["--no-first-run", "--no-default-browser-check", "--disable-gpu", f"--class={CLASS}"])
 
 
@@ -141,7 +142,7 @@ def search(name: str, query: str, limit: int = 20, seconds: float = 90) -> dict:
     spec = SITES[name]
     if not (profile() / "Default").exists():
         return {"ok": False, "site": name, "posts": [], "why": f"not signed in: run `greysearch login {name}` and sign in in the window it opens"}
-    wait = engine_rota.reserve(f"account {name}", *GAP)
+    wait = engine_rota.reserve(f"account {name}", *GAP, within=60)
     if wait > 60:
         return {"ok": False, "site": name, "posts": [], "why": f"searched a moment ago; the next search of {spec['name']} is in {round(wait)} s"}
     time.sleep(wait)

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shutil
 import sys
+
+import store
 
 
 def _choice(a: argparse.Namespace, ask: bool) -> tuple:
@@ -24,9 +28,28 @@ def _choice(a: argparse.Namespace, ask: bool) -> tuple:
     return want, db
 
 
+def _server() -> list:
+    """The full command an agent starts."""
+    me = os.path.abspath(sys.argv[0])
+    return [sys.executable, me, "mcp"] if me.endswith(".py") else [me, "mcp"]
+
+
+def _connect(command: list | None, keys: list, file: str) -> int:
+    """With no agent named, every agent that is really here: Claude Code only when its command is."""
+    import agents
+    keys = keys or [x.key for x in agents.known() if x.found() and (x.shape != "cli" or shutil.which(x.command))]
+    if keys or file:
+        return agents.apply("greysearch", command, keys, file)
+    print("No AI agent was found on this computer.")
+    if command:
+        print("Add this to the MCP settings of your agent:\n\n" + agents.snippet("greysearch", command))
+    return 0
+
+
 def main() -> int:
     top = argparse.ArgumentParser(prog="greysearch", description="Web research with an answer, its evidence and its sources.")
-    sub = top.add_subparsers(dest="command", required=True, metavar="{ask,deep,thread,article,read,links,social,login,verify,mcp,doctor}")
+    top.add_argument("--version", action="version", version=f"greysearch {store.VERSION}")
+    sub = top.add_subparsers(dest="command", required=True, metavar="{ask,deep,thread,article,read,links,social,login,verify,library,mcp,connect,disconnect,doctor}")
     for name, text in (("ask", "answer a question from about ten pages"), ("deep", "deep research: dozens of pages, several rounds")):
         p = sub.add_parser(name, help=text)
         p.add_argument("question")
@@ -49,7 +72,7 @@ def main() -> int:
     p.add_argument("--engine", action="append", default=[], help="ask exactly this engine; repeat for more")
     p.add_argument("--category", default="general", help="images, videos, news, science, it, files, music, map, repos, books, "
                    "shopping, 'social media' or 'q&a' (needs your own SearXNG)")
-    p.add_argument("--language", default="", help="results in this language or country, for example de, ja or pt-BR")
+    p.add_argument("--language", default="", help="results in this language or country, for example de, ja or pt-BR (needs your own SearXNG)")
     p.add_argument("--limit", type=int, default=12, help="most results (default 12)")
     p.add_argument("--json", action="store_true", help="print the results as JSON, with every image, video, map and file field")
     p = sub.add_parser("article", help="check an article written from a thread against its sources, then save it")
@@ -65,7 +88,14 @@ def main() -> int:
     p = sub.add_parser("verify", help="check claims against the sources of a thread")
     p.add_argument("thread")
     p.add_argument("claim", nargs="+")
+    p = sub.add_parser("library", help="search the pages kept with --out rag, without the network; alone it lists the libraries")
+    p.add_argument("name", nargs="?", default="")
+    p.add_argument("words", nargs="*")
     sub.add_parser("mcp", help="run the MCP server")
+    for name, text in (("connect", "add the MCP server to the AI agents on this computer"), ("disconnect", "take it out of them again")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("--agent", action="append", default=[], metavar="NAME", help="only this agent, such as claude or opencode; repeat for more")
+        p.add_argument("--file", default="", metavar="PATH", help="a JSON settings file with an mcpServers section, for any other agent")
     p = sub.add_parser("doctor", help="check that searching and reading work here")
     p.add_argument("--json", action="store_true")
     a = top.parse_args()
@@ -73,6 +103,18 @@ def main() -> int:
     if a.command == "mcp":
         import greysearch_mcp
         return greysearch_mcp.main()
+    if a.command in ("connect", "disconnect"):
+        return _connect(_server() if a.command == "connect" else None, a.agent, a.file)
+    if a.command == "library":
+        import library
+        if not a.words:
+            print("\n".join(library.names()) or "No library yet. --out rag --db NAME makes one.")
+            return 0
+        try:
+            print(library.write_up(" ".join(a.words), a.name))
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
+        return 0
     if a.command == "doctor":
         import doctor
         return doctor.main(a.json)
@@ -82,7 +124,7 @@ def main() -> int:
         def note(stage: str, data: dict) -> None:
             print(f"{stage} ({', '.join(f'{k} {v}' for k, v in data.items())})", file=sys.stderr, flush=True)
 
-        more = {"quick": True, "max_seconds": 60} if a.command == "ask" else \
+        more = {"quick": True, "max_seconds": 90} if a.command == "ask" else \
             {"questions": a.part, "max_pages": a.pages, "max_seconds": a.seconds, "language": a.language}
         want, db = _choice(a, a.command == "deep")
         result = deep_research.research(a.question, thread=a.thread, progress=note, output=want, db=db, **more)
@@ -90,8 +132,13 @@ def main() -> int:
         return 0 if result["ok"] else 1
     if a.command == "article":
         import deep_research
-        with open(a.file, encoding="utf-8") as f:
-            result = deep_research.written(a.thread, f.read(), a.out)
+        try:
+            with open(a.file, encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError) as why:
+            print(f"Could not read {a.file}: {getattr(why, 'strerror', '') or 'it is not a text file'}", file=sys.stderr)
+            return 1
+        result = deep_research.written(a.thread, text, a.out)
         print(result["report_text"])
         return 0 if result["ok"] else 1
     if a.command == "login":
@@ -134,8 +181,21 @@ def main() -> int:
         print()
     for name, why in (found.get("engines_silent") or {}).items():
         print(f"{name}: {why}", file=sys.stderr)
+    if not found["results"]:
+        print("No results.", file=sys.stderr)
     return 0 if found["results"] else 1
 
 
+def leave(code: int) -> None:
+    """End now: a search server that is still silent must not keep a finished command open."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
+def run() -> None:
+    leave(main())
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run()

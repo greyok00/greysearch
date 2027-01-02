@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python: ["3.11", "3.13"]
+        python: ["3.10", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -23,5 +23,17 @@ jobs:
         run: |
           python -m build --wheel
           pip install --force-reinstall --no-deps dist/*.whl
-          cd /tmp && greysearch --help
+          cd /tmp && greysearch --version
           echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | greysearch mcp | grep -q greysearch_health
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Search engines may refuse GitHub's address, so there it is enough that the installed program reads a page.
+      - name: Install as a user does, twice, and remove it again
+        run: |
+          ./install.sh --no-connect || ~/.local/bin/greysearch read https://example.com
+          ./install.sh --no-connect || ~/.local/bin/greysearch read https://example.com
+          ./install.sh --uninstall
+          test ! -e ~/.local/bin/greysearch
+          test ! -e ~/.local/share/greysearch

@@ -1,21 +1,23 @@
 """Ask a search engine on its own page, with no SearXNG in between."""
 from __future__ import annotations
 
-import base64
 import gzip
 import html as _html
 import json
 import os
 import random
 import re
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from typing import Dict, Iterable, List, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import engine_rota
-from page_reader import _browsers, browse, launch
+import store
+from page_reader import NoBrowser, _browsers, browse, launch
 from ranking import bm25, tokens
 
 PAGES = {
@@ -29,6 +31,7 @@ PAGES = {
     "yandex": "https://yandex.com/search/?text={q}",
 }
 USUAL = ("duckduckgo", "bing", "brave", "yahoo")
+LATE_S = 40.0
 _OWN = {"duckduckgo": "duckduckgo.com", "bing": "bing.com|microsoft.com|msn.com", "brave": "brave.com",
         "yahoo": "yahoo.com|yimg.com", "google": "google.com|gstatic.com|googleusercontent.com",
         "startpage": "startpage.com", "mojeek": "mojeek.com", "yandex": "yandex.com|yandex.ru|yandex.net"}
@@ -45,30 +48,6 @@ def local_url() -> str:
 
 def _text(markup: str) -> str:
     return re.sub(r"\s+", " ", _html.unescape(re.sub(r"<!--.*?-->|<[^>]+>", " ", markup))).strip()
-
-def _target(href: str) -> str:
-    """The real address behind an engine's click counter."""
-    href = _html.unescape(href)
-    if href.startswith("//"):
-        href = "https:" + href
-    part = urllib.parse.urlsplit(href)
-    query = urllib.parse.parse_qs(part.query)
-    host = part.hostname or ""
-    if "uddg" in query:
-        return query["uddg"][0]
-    if host.endswith("bing.com") and part.path.startswith("/ck/"):
-        code = (query.get("u") or [""])[0]
-        code = code[2:] if code.startswith("a1") else code
-        try:
-            found = base64.urlsafe_b64decode(code + "=" * (-len(code) % 4)).decode("utf-8", "ignore")
-        except ValueError:
-            return ""
-        return re.sub(r"[?&]msockid=[0-9a-f]+$", "", found)
-    if host.endswith("search.yahoo.com") and "/RU=" in part.path:
-        return urllib.parse.unquote(part.path.split("/RU=", 1)[1].split("/RK=", 1)[0])
-    if part.path == "/url" and (query.get("q") or query.get("url")):
-        return (query.get("q") or query["url"])[0]
-    return href
 
 def _brave_rows(page: str) -> List[Tuple[str, str, str]]:
     """Brave hides the addresses in its links; the page's own data has them."""
@@ -96,7 +75,7 @@ def parse(engine: str, page: str, limit: int = 20) -> List[dict]:
             inside = max(before.rfind("<h2"), before.rfind("<h3")) > max(before.rfind("</h2"), before.rfind("</h3"))
             if not (heading or inside or "result__a" in page[m.start():m.start() + 200]) or _AD.search(m[1]):
                 continue
-            links.append((m.start(), m.end(), _target(m[1]), _text(heading[1] if heading else m[2])))
+            links.append((m.start(), m.end(), engine_rota.address(_html.unescape(m[1])), _text(heading[1] if heading else m[2])))
         raw = [(url, title, _text(page[end:links[i + 1][0] if i + 1 < len(links) else end + 3000].rsplit("<", 1)[0]))
                for i, (_, end, url, title) in enumerate(links)]
     own = re.compile(rf"(^|\.)({_OWN[engine].replace('.', chr(92) + '.')})$")
@@ -110,22 +89,44 @@ def parse(engine: str, page: str, limit: int = 20) -> List[dict]:
                 row["content"] = snippet[:500]
     return list(out.values())[:limit]
 
-def ask(engine: str, query: str, limit: int = 20, patience: float = 45.0) -> Tuple[List[dict], str]:
-    """One engine, one search."""
+OFFLINE = "no internet connection"
+
+
+def online() -> bool:
+    """Tells a computer without a connection from an engine that does not answer."""
+    try:
+        urllib.request.urlopen(urllib.request.Request("https://en.wikipedia.org/", method="HEAD", headers={"User-Agent": f"greysearch/{store.VERSION}"}), timeout=8).close()
+    except urllib.error.HTTPError:
+        pass
+    except OSError:
+        return False
+    return True
+
+
+def ask(engine: str, query: str, limit: int = 20, patience: float = 45.0,
+        over: Optional[threading.Event] = None) -> Tuple[List[dict], str]:
+    """One engine, one search; `over` is set once nobody needs the answer any more."""
     engine = engine.strip().lower()
     if engine not in PAGES:
         return [], "no direct page known"
     lane = f"direct {engine}"
     left = engine_rota.resting(lane)
     if left:
-        return [], f"resting {left / 3600:.1f} h after a refusal"
-    wait = engine_rota.reserve(engine, *engine_rota.WEB_GAP)
+        return [], f"resting {left / 3600:.1f} h after it refused or did not answer"
+    wait = engine_rota.reserve(engine, *engine_rota.WEB_GAP, within=patience)
     if wait > patience:
         return [], f"asked too recently, free in {wait:.0f} s"
-    time.sleep(max(0.0, wait))
+    turn = time.time() + wait
+    if (over or threading.Event()).wait(max(0.0, wait)):
+        engine_rota.give_back(engine, turn, engine_rota.WEB_GAP[0])
+        return [], "not needed any more"
     try:
         status, page = browse(PAGES[engine].format(q=urllib.parse.quote_plus(query)))
+    except NoBrowser as e:
+        return [], str(e)
     except Exception as e:
+        if not online():
+            return [], OFFLINE
         engine_rota.rest(lane, "timeout" if "imeout" in type(e).__name__ else "no answer")
         return [], type(e).__name__
     rows = parse(engine, page, limit)
@@ -169,9 +170,14 @@ def ask_instance(base: str, query: str, limit: int = 20, patience: float = 40.0)
                             content: ((a.querySelector('.content') || {}).innerText || '').trim()}; })""")
             finally:
                 browser.close()
+    except NoBrowser as e:
+        return [], str(e)
     except Exception as e:
+        if not online():
+            return [], OFFLINE
         engine_rota.rest(base, "timeout" if "imeout" in type(e).__name__ else "no answer")
         return [], type(e).__name__
+    rows = [{**r, "url": engine_rota.address(r["url"])} for r in rows]
     rows = [{**r, "engine": host, "engines": [host], "positions": [i + 1]} for i, r in enumerate(rows)
             if r["url"].startswith("http") and r["title"] and engine_rota.on_topic(query, r)][:limit]
     if rows:
@@ -181,7 +187,7 @@ def ask_instance(base: str, query: str, limit: int = 20, patience: float = 40.0)
     return rows, "" if rows else "no useful results"
 
 def _json(url: str) -> dict:
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "greysearch/1.0", "Accept-Encoding": "gzip"}), timeout=10) as r:
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": f"greysearch/{store.VERSION}", "Accept-Encoding": "gzip"}), timeout=10) as r:
         body = r.read()
     return json.loads(gzip.decompress(body) if body[:2] == b"\x1f\x8b" else body)
 
@@ -200,7 +206,7 @@ def instances(query: str, limit: int = 20, tries: int = 2) -> Tuple[List[dict], 
     """Public SearXNG servers, a different one each time, until one answers."""
     asked: List[str] = []
     try:
-        pool = public_servers()
+        pool = engine_rota.in_use(public_servers())
     except (OSError, ValueError):
         return [], asked
     for _ in range(tries):
@@ -213,13 +219,16 @@ def instances(query: str, limit: int = 20, tries: int = 2) -> Tuple[List[dict], 
             return rows, asked
     return [], asked
 
-def search(query: str, limit: int = 20, count: int = 2) -> Tuple[List[dict], List[str]]:
-    """The engines' own pages, two at a time, taking turns."""
-    ready = [e for e in USUAL if not engine_rota.resting(f"direct {e}")]
-    free = set(engine_rota.waits(ready, count))
-    return _together(query, [e for e in ready if e in free], limit)[:2]
+def turns(count: int = 2) -> Tuple[List[str], Dict[str, str]]:
+    """The engines whose turn is next, soonest first, and why others are left out."""
+    left = {e: engine_rota.resting(f"direct {e}") for e in USUAL}
+    return (engine_rota.waits([e for e in USUAL if not left[e]], count),
+            {e: f"resting {s / 3600:.1f} h after it refused or did not answer" for e, s in left.items() if s})
 
-def _together(query: str, names: List[str], limit: int) -> Tuple[List[dict], List[str], Dict[str, str]]:
+def search(query: str, limit: int = 20, count: int = 2) -> Tuple[List[dict], List[str]]:
+    return together(query, turns(count)[0], limit)[:2]
+
+def together(query: str, names: List[str], limit: int) -> Tuple[List[dict], List[str], Dict[str, str]]:
     if not names:
         return [], [], {}
     with ThreadPoolExecutor(min(4, len(names))) as pool:
@@ -246,14 +255,14 @@ def named(query: str, names: Iterable[str], limit: int = 20, base_url: str = "")
         rows, _ = engine_rota.search(base_url, query, names=local, count=len(local), max_wait=60)
     answered = {e for r in rows for e in r.get("engines") or [r.get("engine")]}
     missing = [n for n in names if n not in answered]
-    more, _, why = _together(query, [n for n in missing if n in PAGES], limit)
+    more, _, why = together(query, [n for n in missing if n in PAGES], limit)
     seen = {r.get("url") for r in rows}
     rows = list(rows) + [r for r in more if r["url"] not in seen]
     answered |= {e for r in more for e in r["engines"]}
     for n in missing:
         if n not in answered and n not in why:
             left = engine_rota.resting(n)
-            why[n] = (f"resting {left / 3600:.1f} h after a refusal" if left else "gave no results" if n in known
+            why[n] = (f"resting {left / 3600:.1f} h after it refused or did not answer" if left else "gave no results" if n in known
                       else "not a known engine; see " + base_url + "/preferences")
     return {"ok": bool(rows), "query": query, "engines_asked": names, "engines_answered": sorted(answered & set(names)),
             "engines_silent": {n: w for n, w in why.items() if n not in answered},
@@ -285,39 +294,65 @@ MEDIA = ("img_src", "thumbnail_src", "thumbnail", "resolution", "img_format", "f
          "author", "authors", "publishedDate", "latitude", "longitude", "boundingbox", "address", "magnetlink", "seed",
          "leech", "files", "doi", "pdf_url", "journal", "publisher", "isbn", "price", "views", "template")
 
-def _hands(base_url: str, query: str, category: str, enough: int, end: float, language: str = "") -> Tuple[List[dict], List[str]]:
-    """Deal the local SearXNG fresh engines until enough rows fit the question."""
+def _hands(base_url: str, query: str, category: str, enough: int, end: float, last: float, over: threading.Event,
+           language: str = "") -> Tuple[List[dict], List[str]]:
+    """Deal the local SearXNG fresh engines until enough rows fit the question; the first hand may come late."""
     rows: List[dict] = []
     asked: List[str] = []
-    while time.monotonic() < end - 1 and len(rows) < enough:
-        got, hand = engine_rota.search(base_url, query, category, timeout=max(2.0, end - time.monotonic()), max_wait=0.5,
-                                       language=language)
+    while (left := (end if rows else last) - time.monotonic()) > 1 and len(rows) < enough and not over.is_set():
+        got, hand = engine_rota.search(base_url, query, category, timeout=max(2.0, left), max_wait=0.5 if rows else max(0.5, left - 4),
+                                       language=language, enough=1, over=over)
         if not hand:
             break
         asked += hand
         rows += [r for r in got if r.get("url") and engine_rota.on_topic(query, r)]
     return rows, asked
 
+def _page(name: str, query: str, limit: int, patience: float, over: threading.Event) -> Tuple[List[dict], List[str], Dict[str, str]]:
+    rows, why = ask(name, query, limit, patience, over)
+    return rows, [name], {name: why} if why else {}
+
 def quick(query: str, limit: int = 12, category: str = "general", patience: float = 14.0, language: str = "") -> dict:
     """The local SearXNG and two engine pages side by side: links in seconds."""
     base_url = local_url()
-    category, enough, end = category or "general", min(limit, 8), time.monotonic() + patience
-    settle = end - patience / 2
-    pool = ThreadPoolExecutor(2)
-    jobs = {pool.submit(_hands, base_url, query, category, enough, end, language): "local"}
-    if category == "general" and not language:
-        jobs[pool.submit(search, query, limit, 2)] = "pages"
-    lists, ladder, waiting = [], [], set(jobs)
-    while waiting and time.monotonic() < end:
-        done, waiting = wait(waiting, timeout=max(0.1, min(end, settle if time.monotonic() < settle else end) - time.monotonic()), return_when=FIRST_COMPLETED)
+    category = category or "general"
+    names, silent = turns(len(USUAL)) if category == "general" and not language else ([], {})
+    began = time.monotonic()
+    enough, end, last = min(limit, 8), began + patience, began + max(patience, LATE_S)  # late links are better than none
+    settle, over, encyclopedia = end - patience / 2, threading.Event(), category == "general" and not language
+    pool = ThreadPoolExecutor(2 + len(names))
+    jobs = {pool.submit(_hands, base_url, query, category, enough, end, last, over, language): "local"}
+    # Each engine on its own, so that one still pausing does not hold back the other; the next one steps in for an empty answer.
+    jobs.update({pool.submit(_page, name, query, limit, last - began - 5, over): "pages" for name in names[:2]})
+    lists, ladder, waiting, spare, useful = [], [], set(jobs), names[2:], False
+    if (category != "general" or language) and not engine_rota.catalog(base_url):
+        silent["your SearXNG"] = f"none at {base_url}; a category or a language needs it"
+    while waiting and (now := time.monotonic()) < (end if useful else last):
+        done, waiting = wait(waiting, timeout=max(0.1, (settle if now < settle else end if now < end else last) - now), return_when=FIRST_COMPLETED)
         for job in done:
-            rows, asked = ([], []) if job.exception() else job.result()
+            rows, asked, *why = ([], []) if job.exception() else job.result()
+            silent.update(*why)
             rows = [r for r in rows if engine_rota.on_topic(query, r)]
-            ladder.append(f"{jobs[job]}: {len(rows)} results ({', '.join(asked) or 'every engine is resting'})")
+            ladder.append(f"{jobs[job]}: {len(rows)} results ({', '.join(asked) or 'no engine was free'})")
             lists.append(rows)
-        if len(lists) and sum(map(len, lists)) >= enough and (len(lists) == len(jobs) or time.monotonic() > settle):
+            # An encyclopedia page that only shares words with the question must not end the wait for the engines.
+            useful |= any(jobs[job] != "reference" or engine_rota.on_topic(query, {"title": r.get("title"), "content": "", "url": ""}) for r in rows)
+            if jobs[job] == "pages" and not rows and spare and last - time.monotonic() > 5:
+                more = pool.submit(_page, spare.pop(0), query, limit, last - time.monotonic() - 5, over)
+                jobs[more] = "pages"
+                waiting.add(more)
+        short = sum(map(len, lists)) < enough
+        if encyclopedia and short and (time.monotonic() >= settle or not any(jobs[job] == "local" for job in waiting)):
+            encyclopedia = False
+            more = pool.submit(lambda: (reference(query, limit=limit), ["wikipedia"]))  # open to programs, so never used up
+            jobs[more] = "reference"
+            waiting.add(more)
+        if not short and (len(lists) == len(jobs) or time.monotonic() > settle):
             break
+    over.set()
     pool.shutdown(wait=False, cancel_futures=True)
+    if not any(lists) and any(jobs[job] == "pages" for job in waiting):
+        silent["search engines"] = f"no answer within {last - began:.0f} seconds; try again in a minute"
     found: Dict[str, dict] = {}
     for r in (r for rows in lists for r in rows):
         row = found.setdefault(r["url"].rstrip("/"), {"title": r.get("title") or "", "url": r["url"], "snippet": "", "names": set(), "place": 0.0})
@@ -334,6 +369,6 @@ def quick(query: str, limit: int = 12, category: str = "general", patience: floa
     best = [rows[i] for i in order][:limit]
     return {"ok": len(best) >= min(limit, 5), "query": query, "category": category,
             "results": [{"title": r["title"], "url": r["url"], "snippet": r["snippet"], "engine": ", ".join(sorted(r["names"])), **r.get("more", {})} for r in best],
-            "ladder": ladder, "engines_tried": sorted({n for r in best for n in r["names"]})}
+            "ladder": ladder, "engines_silent": silent, "engines_tried": sorted({n for r in best for n in r["names"]})}
 
 __all__ = ["PAGES", "USUAL", "ask", "ask_instance", "instances", "named", "parse", "quick", "search"]

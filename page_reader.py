@@ -9,7 +9,7 @@ import re
 import shutil
 import socket
 import subprocess
-import tempfile
+import sys
 import threading
 import time
 import urllib.error
@@ -18,12 +18,18 @@ import urllib.request
 import warnings
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 warnings.filterwarnings("ignore", module="urllib3")
 import trafilatura
 
+import store
 from ranking import flat
+
+BROWSERS = Path(sys.prefix).parent / "patchright-browsers"
+if BROWSERS.is_dir():
+    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(BROWSERS))
 
 READERS = 8
 SITE_GAP = (4.0, 8.0)
@@ -88,10 +94,30 @@ def public(url: str) -> bool:
     return bool(infos) and all(ipaddress.ip_address(i[4][0].split("%")[0]).is_global for i in infos)
 
 
+def chromium(pw: Any) -> dict:
+    """Which browser to start: the one named, else the one patchright brought, else one that is installed."""
+    path = os.environ.get("GREYSEARCH_CHROMIUM") or ""
+    if not path and not os.path.exists(pw.chromium.executable_path):
+        path = next(filter(None, map(shutil.which, ("chromium", "chromium-browser", "google-chrome"))), "")
+    # Its settings, certificates and caches stay in our folder instead of the user's.
+    folder = store.HOME / "browser"
+    (folder / "fontconfig").mkdir(parents=True, exist_ok=True)  # else browsers starting together write ~/.fontconfig
+    own = dict.fromkeys(("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"), str(folder))
+    return {"env": {**os.environ, **own}, **({"executable_path": path} if path else {"channel": "chromium"})}
+
+
+class NoBrowser(RuntimeError):
+    """The browser of this computer does not start, whatever the page."""
+
+
 def launch(pw: Any) -> Any:
-    """The installed Chromium, else the one patchright brought."""
-    return pw.chromium.launch(headless=True, executable_path=os.environ.get("GREYSEARCH_CHROMIUM") or shutil.which("chromium"),
-                              args=["--disable-gpu", "--no-first-run", "--no-default-browser-check"])
+    try:
+        return pw.chromium.launch(headless=True, **chromium(pw), args=["--disable-gpu", "--no-first-run", "--no-default-browser-check"])
+    except Exception as e:
+        lacks = re.search(r"[\w.+-]+\.so[\w.]*(?=: cannot open shared object)", str(e))
+        why = f"the system library {lacks[0]} is missing" if lacks else type(e).__name__
+        raise NoBrowser(f"the browser does not start ({why}); run install.sh again") from None
+
 
 def browse(url: str, timeout: float = 25, cap: int = 4_000_000) -> Tuple[int, str]:
     """Status and markup of a page after its scripts ran."""
@@ -110,6 +136,7 @@ class Gaps:
 
     def __init__(self) -> None:
         self.next: Dict[str, float] = {}
+        self.full: set = set()
         self.lock = threading.Lock()
 
     def wait(self, name: str) -> None:
@@ -132,7 +159,7 @@ def _download(url: str, timeout: float = 15, cap: int = 12_000_000) -> tuple:
     if not public(url):
         raise ValueError("not a public web address")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Redirects)
-    req = urllib.request.Request(url, headers={"User-Agent": "greysearch/1.0" if domain(url).endswith("wikipedia.org") else AGENT, "Accept-Language": "en,*;q=0.5",
+    req = urllib.request.Request(url, headers={"User-Agent": f"greysearch/{store.VERSION}" if domain(url).endswith("wikipedia.org") else AGENT, "Accept-Language": "en,*;q=0.5",
                                                "Accept": "text/html,application/pdf,text/plain,*/*;q=0.8"})
     try:
         with opener.open(req, timeout=timeout) as r:
@@ -142,14 +169,9 @@ def _download(url: str, timeout: float = 15, cap: int = 12_000_000) -> tuple:
         return e.code, "", "utf-8", b"", url
 
 
-def _pdf_text(body: bytes) -> str:
-    if not shutil.which("pdftotext"):
-        return ""
-    with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
-        f.write(body)
-        f.flush()
-        return subprocess.run(["pdftotext", "-q", "-l", "80", f.name, "-"], capture_output=True, timeout=40,
-                              check=False).stdout.decode("utf-8", "replace")
+def pdf_text(body: bytes) -> str:
+    return subprocess.run([sys.executable, str(Path(__file__).with_name("pdf_text.py"))], input=body, capture_output=True, timeout=40,
+                          check=False).stdout.decode("utf-8", "replace")
 
 
 def _plain(raw: str) -> Dict[str, str]:
@@ -179,13 +201,15 @@ def page_text(raw: str, url: str) -> Dict[str, str]:
 
 def read_page(url: str, gaps: Gaps, least: int = 300) -> dict:
     """Plain request first."""
+    if site(url) in gaps.full:
+        return {"ok": False, "url": url, "why": "left alone: this site said too many requests (429)"}
     gaps.wait(site(url))
     status, why, page = 0, "", {"text": "", "title": "", "date": ""}
     raw, final = "", url
     try:
         status, kind, charset, body, final = _download(url)
         if "pdf" in kind or body[:5] == b"%PDF-":
-            page["text"] = _pdf_text(body)
+            page["text"] = pdf_text(body)
             why = "" if page["text"].strip() else "PDF without readable text"
         elif body:
             try:
@@ -195,6 +219,8 @@ def read_page(url: str, gaps: Gaps, least: int = 300) -> dict:
             page = page_text(raw, final)
     except Exception as e:
         why = f"{type(e).__name__}: {flat(e, 90)}"
+    if status == 429:
+        gaps.full.add(site(url))
     if status in (404, 410, 429, 451) or why.startswith(("ValueError", "PDF")):
         return {"ok": False, "url": url, "why": why or f"refused or gone ({status})"}
     if len(page["text"]) < 400 and not _BOT_CHECK.search(raw[:20_000]):
@@ -203,7 +229,7 @@ def read_page(url: str, gaps: Gaps, least: int = 300) -> dict:
             status, raw = browse(url, 20)
             page, why = page_text(raw, final), ""
         except Exception as e:
-            why = f"browser: {type(e).__name__}"
+            why = str(e) if isinstance(e, NoBrowser) else f"browser: {type(e).__name__}"
     text, flags = sanitize(page["text"])
     if len(text) < 2500 and _BOT_CHECK.search(f"{page['title']} {text}"):
         return {"ok": False, "url": url, "why": "asks for a human check; left alone"}

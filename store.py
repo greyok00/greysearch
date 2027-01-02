@@ -7,9 +7,10 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+VERSION = "1.2.0"
 KEEP_DAYS = 14
 
-HOME = Path(os.environ.get("GREYSEARCH_HOME") or Path.home() / ".cache" / "greysearch")
+HOME = Path(os.environ.get("GREYSEARCH_HOME") or Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "greysearch")
 
 
 def path() -> Path:

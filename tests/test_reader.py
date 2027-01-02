@@ -1,3 +1,7 @@
+import shutil
+
+import pytest
+
 import page_reader as pr
 
 
@@ -32,3 +36,30 @@ def test_reading_stops_when_enough_pages_are_in(monkeypatch):
     rows = [{"url": f"https://s{i}.org/", "title": "t", "date": ""} for i in range(9)]
     good, bad = pr.read_pages(rows, pr.Gaps(), pr.time.monotonic() + 5, 3)
     assert len(good) == 3 and good[0]["title"] == "t" and not bad
+
+
+def test_a_pdf_is_read_without_any_system_program(monkeypatch):
+    import doctor
+    monkeypatch.setenv("PATH", "")
+    assert "Reading works" in pr.pdf_text(doctor.PDF)
+    assert pr.pdf_text(b"%PDF-1.4 broken") == ""
+
+
+def test_a_pdf_is_read_with_pdftotext_when_the_package_is_missing(monkeypatch, tmp_path):
+    import doctor
+    if not shutil.which("pdftotext"):
+        pytest.skip("pdftotext is not installed")
+    (tmp_path / "pypdfium2.py").write_text("raise ImportError\n")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    assert "Reading works" in pr.pdf_text(doctor.PDF)
+
+
+def test_a_site_that_says_too_many_requests_is_left_alone_for_the_run(monkeypatch):
+    asked = []
+    monkeypatch.setattr(pr, "SITE_GAP", (0, 0))
+    monkeypatch.setattr(pr, "_download", lambda url, *a, **k: asked.append(url) or (429, "", "utf-8", b"", url))
+    gaps = pr.Gaps()
+    assert "429" in pr.read_page("https://example.com/a", gaps)["why"]
+    assert "429" in pr.read_page("https://www.example.com/b", gaps)["why"]
+    pr.read_page("https://example.org/c", gaps)
+    assert asked == ["https://example.com/a", "https://example.org/c"]

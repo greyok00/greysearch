@@ -71,3 +71,115 @@ def test_search_words():
     assert dr.short_query("Why is the sky blue?") == "Why is the sky blue"
     long = "What is the best way to insulate an old attic without making it damp in the winter?"
     assert dr.short_query(long) == "insulate old attic without making damp winter"
+
+
+def test_a_word_that_only_starts_sentences_is_not_a_name():
+    found = [{"all": [
+        {"site": "a.example", "text": "However, it works. Even in Winnipeg it works. Some prefer the Mitsubishi Hyper Heat model."},
+        {"site": "b.example", "text": "However, some fail. Even so, Winnipeg is cold. Some buy a Mitsubishi Hyper Heat unit. Winnipeg agrees."}]}]
+    names = dr.leads(["how do heat pumps perform"], found)
+    assert "Winnipeg" in names and "Mitsubishi Hyper Heat" in names
+    assert not {"However", "Even", "Some"} & set(names)
+
+
+def test_a_smaller_question_keeps_the_subject(monkeypatch):
+    jobs, judged = [], []
+    monkeypatch.setattr(dr, "search", lambda todo, *a: jobs.extend(todo) or {j[0]: dict(HITS) for j in todo})
+    real = dr.evidence
+    monkeypatch.setattr(dr, "evidence", lambda q, *a: judged.append(q) or real(q, *a))
+    parts = ["Who can apply?", "How much of the cost is paid?", "ThinkPad X1 replacement battery price and heat pump noise"]
+    out = dr.research("heat pump subsidy rules in Germany", parts, rounds=1)
+    for i in (0, 1):
+        assert all("heat pump subsidy" in j[1] and "Germany" in j[1] for j in jobs if j[0] == i), jobs
+    assert not any("subsidy" in j[1] for j in jobs if j[0] == 2)
+    assert "heat pump" in judged[0] and judged[2] == parts[2]
+    assert [a["question"] for a in out["answer"]] == parts
+    judged.clear()
+    again = dr.from_thread(out["thread"], ("answer",))
+    assert "heat pump" in judged[0] and [a["question"] for a in again["answer"]] == parts
+
+
+def test_a_foreign_search_keeps_the_subject(monkeypatch):
+    jobs = []
+    monkeypatch.setattr(dr, "search", lambda todo, *a: jobs.extend(todo) or {j[0]: dict(HITS) for j in todo})
+    german = {"cost": "Kosten", "paid": "bezahlt", "heat": "Wärme", "pump": "Pumpe", "subsidy": "Förderung", "Germany": "Deutschland"}
+
+    def to(text, target="en", source=""):
+        if target == "en":
+            return text
+        if "?" in text:
+            return "Wie hoch ist der Anteil der Kosten, der dabei übernommen wird? (Regeln für die Förderung von Wärmepumpen in Deutschland)"
+        return " ".join(german.get(w, w) for w in text.split())
+
+    monkeypatch.setattr(dr.translate, "to", to)
+    out = dr.research("heat pump subsidy rules in Germany", ["How much of the cost is paid?"], rounds=2, language="de")
+    abroad = [j[1] for j in jobs if j[0] == 1]
+    assert abroad and all("Förderung" in q and "Deutschland" in q for q in abroad), abroad
+    assert out["answer"][1]["question"] == ("How much of the cost is paid? (German sources: Wie hoch ist der Anteil der Kosten, "
+                                            "der dabei übernommen wird?)")
+
+
+def test_a_curly_apostrophe_still_says_not():
+    for no in ("doesn't", "doesn\u2019t", "couldn\u2019t", "haven't", "does not"):
+        assert dr._TURN.search(f"The pump {no} heat below zero"), no
+    assert not dr._TURN.search("The pump\u2019s tank keeps the front warm")
+
+
+def test_each_half_of_a_sentence_is_checked_for_a_reversed_meaning(monkeypatch):
+    from types import SimpleNamespace
+    source = ("Sodium cells keep more usable capacity in severe cold, but that doesn\u2019t make them a universal replacement for "
+              "lithium iron phosphate. Lithium cells lose capacity below freezing.")
+    monkeypatch.setattr(dr, "Thread", lambda *a: SimpleNamespace(id="t", pages=[{"n": 1, "text": source, "passages": [source]}]))
+
+    def verdict(claim):
+        return dr.verify([claim + " [1]"], "t")["report_text"].splitlines()[2].split(":")[0]
+
+    keep, lose = "Sodium cells keep more usable capacity in severe cold", "Sodium cells do not keep more usable capacity in severe cold"
+    assert verdict(f"{keep}, but that does not make them a universal replacement for lithium iron phosphate").startswith("PASSAGE FOUND")
+    assert "REVERSED" in verdict(f"{keep}, but that makes them a universal replacement for lithium iron phosphate")
+    assert "REVERSED" in verdict(f"{lose}, but that does not make them a universal replacement for lithium iron phosphate")
+    assert verdict(keep).startswith("PASSAGE FOUND") and "REVERSED" in verdict(lose)
+
+
+def test_one_slow_server_does_not_hold_up_a_round(monkeypatch):
+    import threading
+    import time
+    monkeypatch.undo()
+    slow = threading.Event()
+    row = {"url": "https://fast.example/a", "title": "heat pump noise level", "content": "heat pump noise level", "positions": [1]}
+    late_row = {**row, "url": "https://late.example/a"}
+    monkeypatch.setattr(dr.direct_engines, "instances", lambda q, *a: (slow.wait(20) and [late_row] or [], ["https://slow.example"]))
+    monkeypatch.setattr(dr.direct_engines, "search", lambda q, *a, **k: ([row] * 4, ["bing"]))
+    jobs, late = [(0, "heat pump noise level", "instances", ()), (0, "heat pump noise level", "direct", ())], []
+    began = time.monotonic()
+    first = dr.search(jobs, None, 1.0, late)
+    assert time.monotonic() - began < 5 and [r["url"] for r in first[0].values()] == ["https://fast.example/a"]
+    slow.set()
+    time.sleep(0.3)
+    second = dr.search([(0, "heat pump noise", "direct", ())], None, 1.0, late)
+    assert "https://late.example/a" in [r["url"] for r in second[0].values()] and not late
+
+
+def test_the_program_ends_without_waiting_for_a_slow_server(tmp_path):
+    import os
+    import subprocess
+    import sys
+    import time
+    code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import greysearch_cli as c, deep_research as d\n"
+            "d.direct_engines.instances = lambda q, *a: (time.sleep(25), ([], []))[1]\n"
+            "d.direct_engines.search = lambda q, *a, **k: ([], [])\n"
+            "c.main = lambda *a: d.search([(0, 'heat pump', 'instances', ())], None, 0.5, []) and 3 or 3\n"
+            "print('said'); c.leave(c.main())")
+    began = time.monotonic()
+    got = subprocess.run([sys.executable, "-c", code, str(dr.Path(dr.__file__).parent) if hasattr(dr, "Path") else os.path.dirname(dr.__file__)],
+                         capture_output=True, text=True, timeout=60, env={**os.environ, "GREYSEARCH_HOME": str(tmp_path)})
+    assert got.returncode == 3 and "said" in got.stdout, got.stderr[-300:]
+    assert time.monotonic() - began < 15
+
+
+def test_an_article_file_that_is_not_there_gets_a_plain_answer(monkeypatch, capsys, tmp_path):
+    import sys
+    import greysearch_cli
+    monkeypatch.setattr(sys, "argv", ["greysearch", "article", "t", str(tmp_path / "gone.md")])
+    assert greysearch_cli.main() == 1
+    assert "Could not read" in capsys.readouterr().err

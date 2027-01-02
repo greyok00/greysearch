@@ -19,11 +19,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import deep_research
 import direct_engines
 import engine_rota
+import library
 import social
+import store
 from page_reader import Gaps, canonical
 from ranking import flat
 
-VERSION = "1.1.0"
 PAGE_CHARS = 20_000
 
 TOOLS = [
@@ -40,7 +41,7 @@ TOOLS = [
             "5. Only links: links_only=true, or engines=[\"bing\", \"github\"] to ask certain engines.\n"
             "6. What comes back: output= names any of answer (the reply here, the usual), wiki (a wiki article written to a file: "
             "the query is its title, each of questions= a section), pdf (that article as a printable guide with its sources) and rag (the pages that answered are kept in the library db= "
-            "for later offline searches). Before deep research, when the user has not said which of these they want, ask them: "
+            "on this computer; query= with db= alone searches it later without the network). Before deep research, when the user has not said which of these they want, ask them: "
             "the answer, a wiki article, a PDF guide, kept in a library, or all. thread= with output= and no query makes a wiki article or "
             "library entry from research already done, without searching again.\n"
             "Grey Search calls no language model of its own. Analysis and writing are yours, whichever model you are: write from "
@@ -63,7 +64,7 @@ TOOLS = [
             "article": {"type": "string", "description": "With thread=: an article you wrote from that research, in Markdown with [n] after "
                         "every sentence. It is checked against the sources and saved (output pdf for a PDF too)"},
             "max_posts": {"type": "integer", "description": "With social=: keep scrolling until this many posts on the subject (20, most 100)"},
-            "db": {"type": "string", "description": "With output rag: the library to keep the pages in (made if it does not exist)"},
+            "db": {"type": "string", "description": "With output rag: the library to keep the pages in (made if it does not exist). With only query=: the library to search"},
             "verify": {"type": "array", "items": {"type": "string"},
                        "description": "Claims to check against the sources of thread=, each as 'claim [source number]'"},
             "url": {"type": "string", "description": "Read this one page or PDF"},
@@ -75,7 +76,7 @@ TOOLS = [
                          "description": "With links_only=: the kind of engines to ask (needs your own SearXNG)"},
             "language": {"type": "string", "description": "Search abroad as well: de, fr, ja, pt and so on. Research asks each question "
                          "again in that language and gives the foreign answers with an English translation. With links_only=, write "
-                         "the query in that language"},
+                         "the query in that language (needs your own SearXNG)"},
             "include": {"type": "array", "items": {"type": "string", "enum": ["news", "science", "code"]},
                         "description": "Deep research: always ask these kinds of engines too"},
             "max_pages": {"type": "integer", "description": "Deep research: most pages to read (default 40, max 80)"},
@@ -193,6 +194,8 @@ def greysearch(a: dict) -> str:
     if not query and not asks:
         return "Give a query=, or url= to read one page."
     query = query or asks[0]
+    if db and not a.get("output"):
+        return library.write_up(query, db)
     if a.get("engines"):
         return _links(query, direct_engines.named(query, _texts(a["engines"])))
     if a.get("links_only"):
@@ -207,7 +210,7 @@ def greysearch(a: dict) -> str:
             query, asks, thread=thread, include=_texts(a.get("include")), progress=note, output=want, db=db,
             language=str(a.get("language") or ""), max_pages=int(_number(a.get("max_pages"), 40, 4, 80)),
             max_seconds=_number(a.get("max_seconds"), 300, 60, 1800))) if a.get("deep_research") or len(asks) > 1 else \
-            (lambda note: deep_research.research(query, asks, thread=thread, quick=True, max_seconds=60, progress=note, output=want, db=db))
+            (lambda note: deep_research.research(query, asks, thread=thread, quick=True, max_seconds=90, progress=note, output=want, db=db))
 
         def both(note: Callable) -> dict:
             posts = _research.submit(lambda: [social.search(s, query, int(_number(a.get("max_posts"), 20, 1, 100))) for s in sites])
@@ -219,7 +222,7 @@ def greysearch(a: dict) -> str:
             query, asks, thread=thread, include=_texts(a.get("include")), progress=note, output=want, db=db,
             language=str(a.get("language") or ""),
             max_pages=int(_number(a.get("max_pages"), 40, 4, 80)), max_seconds=_number(a.get("max_seconds"), 300, 60, 1800)))
-    return _start(query, lambda note: deep_research.research(query, asks, thread=thread, quick=True, max_seconds=60, progress=note,
+    return _start(query, lambda note: deep_research.research(query, asks, thread=thread, quick=True, max_seconds=90, progress=note,
                                                                   output=want, db=db))
 
 
@@ -228,13 +231,16 @@ def greysearch_health(a: dict) -> str:
     if run_id:
         return _answer(run_id) if run_id in _runs else f"No research called {run_id} in this session."
     known = engine_rota.stats()
+    silent = sorted(n for n, v in known.items() if engine_rota.never_answered(v["answers"], v["refusals"]))
+    known = {n: v for n, v in known.items() if n not in silent}
     working = sorted(n for n, v in known.items() if v["working"])
     resting = [f"{n} ({v['rests_for_s'] / 3600:.1f} h, {flat(v['error'], 40)})" for n, v in sorted(known.items()) if not v["working"]]
     running = [f"{k}: {r['query']} ({r['progress']})" for k, r in _runs.items() if not r["job"].done()]
     own = direct_engines.local_url()
     return "\n".join([f"Your SearXNG at {own}: {'answers' if engine_rota.catalog(own) else 'not there, other routes are used'}",
                       f"Engines working: {', '.join(working) or 'none asked yet'}",
-                      f"Engines resting after a refusal: {', '.join(resting) or 'none'}",
+                      f"Engines resting after they refused or did not answer: {', '.join(resting) or 'none'}",
+                      f"Set aside because they never answered here, one try a week: {', '.join(silent) or 'none'}",
                       f"Running: {'; '.join(running) or 'nothing'}"])
 
 
@@ -268,7 +274,7 @@ def main() -> int:
             continue
         if method == "initialize":
             _send({"id": rid, "result": {"protocolVersion": (req.get("params") or {}).get("protocolVersion") or "2025-06-18",
-                                         "capabilities": {"tools": {}}, "serverInfo": {"name": "greysearch", "version": VERSION}}})
+                                         "capabilities": {"tools": {}}, "serverInfo": {"name": "greysearch", "version": store.VERSION}}})
         elif method == "tools/list":
             _send({"id": rid, "result": {"tools": TOOLS}})
         elif method == "tools/call" and rid is not None:

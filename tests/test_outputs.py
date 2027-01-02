@@ -43,20 +43,40 @@ def test_earlier_research_becomes_a_wiki_article_without_searching(monkeypatch):
     assert not dr.from_thread("nothing-here")["ok"]
 
 
-def test_the_library_gets_the_thread_and_gives_a_receipt(monkeypatch, tmp_path):
-    home = tmp_path / "kb"
-    home.mkdir()
-    (home / "keep_thread.py").write_text(
-        "import json, sys\na = json.load(sys.stdin)\n"
-        "print(json.dumps({'db': a['db'], 'records_before': 2, 'records_after': 5, 'records_added': 3, 'duplicates': 0,"
-        " 'admitted': [{'url': a['thread'], 'used': a['used']}], 'rejected': []}))\n")
-    monkeypatch.setenv("GREYSEARCH_LIBRARY", str(home))
+def test_the_library_keeps_the_pages_and_finds_them_again(monkeypatch, tmp_path):
+    monkeypatch.setenv("GREYSEARCH_LIBRARY", str(tmp_path / "kept"))
     out = dr.research(ASK, output="rag", db="heat")
-    assert out["rag"]["ok"] and out["rag"]["admitted"][0] == {"url": out["thread"], "used": out["used"]}
-    assert "LIBRARY heat: 3 records added from 1 pages (2 before, 5 now)" in out["report_text"]
-    monkeypatch.setenv("GREYSEARCH_LIBRARY", str(tmp_path / "none"))
-    assert "nothing kept" in dr.research(ASK, output="rag", db="heat")["report_text"]
-    assert not library.keep("t", [1], "bad name")["ok"]
+    count = len(out["used"])
+    assert out["rag"]["ok"] and (out["rag"]["added"], out["rag"]["pages"]) == (count, count)
+    assert f"LIBRARY heat: {count} pages added, 0 renewed, {count} in it now" in out["report_text"]
+    again = dr.research(ASK, output="rag", db="heat")["rag"]
+    assert (again["added"], again["renewed"], again["pages"]) == (0, count, count)
+    assert library.names() == ["heat"]
+    found = library.find(ASK, "heat")
+    assert found and FACT[:40] in " ".join(f["text"] for f in found)
+    assert "LIBRARY heat: " in greysearch_mcp.greysearch({"query": ASK, "db": "heat"})
+    assert library.find("zebra", "heat") == []
+
+
+def test_a_rag_on_this_computer_gets_the_pages_too(monkeypatch, tmp_path):
+    taker = tmp_path / "taker.py"
+    taker.write_text("import json, os, sys\na = json.load(sys.stdin)\nprint('loading')\nprint(json.dumps({'records_added': len(a['used']), "
+                     "'records_after': 9, 'asked': [a['db'], a['thread'], os.environ['GREYSEARCH_HOME']]}))\n")
+    monkeypatch.setenv("GREYSEARCH_LIBRARY", str(tmp_path / "kept"))
+    monkeypatch.setenv("GREYSEARCH_RAG", str(taker))
+    out = dr.research(ASK, output="rag", db="heat")
+    assert out["rag"]["ok"] and out["rag"]["handed"]["asked"] == ["heat", out["thread"], str(tmp_path)]
+    assert f"RAG heat: {len(out['used'])} records added, 9 in it now" in out["report_text"]
+    taker.write_text("import sys\nsys.exit('the model is missing')\n")
+    said = dr.research(ASK, output="rag", db="heat")["report_text"]
+    assert "RAG: nothing added, the model is missing" in said and "LIBRARY heat: " in said
+
+
+def test_a_library_that_cannot_be_used_says_why(monkeypatch, tmp_path):
+    monkeypatch.setenv("GREYSEARCH_LIBRARY", str(tmp_path / "kept"))
+    assert "nothing kept" in dr.research(ASK, output="rag", db="bad name")["report_text"]
+    with pytest.raises(ValueError, match="no library called cold"):
+        library.find("words", "cold")
 
 
 def test_the_tool_takes_output_and_asks_for_a_library_name():

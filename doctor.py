@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import time
 
 import direct_engines
@@ -26,12 +25,19 @@ def public_servers() -> tuple:
 
 
 def engine_pages() -> tuple:
-    rows, asked = direct_engines.search("python packaging guide", 5)
-    return bool(rows), f"{len(rows)} results from {', '.join(asked) or 'nobody: all are resting'}"
+    """Each engine by name, because some of them turn away some addresses."""
+    rows, asked, why = direct_engines.together("python packaging guide", list(direct_engines.USUAL), 10)
+    if not rows and len(set(why.values())) == 1:
+        return False, why[asked[0]]
+    count = {n: sum(n in r["engines"] for r in rows) for n in asked}
+    return bool(rows), "; ".join(f"{n} {why.get(n) or f'{count[n]} results'}" for n in asked)
 
 
 def browser() -> tuple:
-    status, page = page_reader.browse("https://example.com/")
+    try:
+        status, page = page_reader.browse("https://example.com/")
+    except page_reader.NoBrowser as e:
+        return False, str(e)
     return status == 200 and "Example Domain" in page, "opens and reads pages"
 
 
@@ -40,9 +46,15 @@ def reading() -> tuple:
     return page["ok"], f"{len(page['text'])} characters of a test page" if page["ok"] else page["why"]
 
 
+PDF = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj "
+       b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 100]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>endobj "
+       b"4 0 obj<</Length 43>>stream\nBT /F 12 Tf 20 50 Td (Reading works) Tj ET\nendstream endobj "
+       b"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj trailer<</Root 1 0 R>>")
+
+
 def pdfs() -> tuple:
-    found = shutil.which("pdftotext")
-    return bool(found), "pdftotext is there" if found else "install poppler-utils to read PDFs"
+    ok = "Reading works" in page_reader.pdf_text(PDF)
+    return ok, "a test file was read" if ok else "the test file could not be read; it takes the Python package pypdfium2 or the program pdftotext"
 
 
 def judging() -> tuple:

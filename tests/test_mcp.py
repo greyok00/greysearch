@@ -1,7 +1,7 @@
 import json
 import subprocess
 import sys
-import time
+import threading
 from pathlib import Path
 
 import deep_research
@@ -25,10 +25,12 @@ def test_a_real_client_can_connect_and_list_the_tools(tmp_path):
 
 def test_a_long_run_is_handed_over_by_its_id(monkeypatch):
     monkeypatch.setenv("GREYSEARCH_WAIT_S", "0.2")
-    monkeypatch.setattr(deep_research, "research", lambda *a, **k: (time.sleep(0.6), {"report_text": "ANSWER"})[1])
+    done = threading.Event()
+    monkeypatch.setattr(deep_research, "research", lambda *a, **k: (done.wait(60), {"report_text": "ANSWER"})[1])
     first = json.loads(mcp.greysearch({"query": "slow one", "deep_research": True}))
     assert first["status"] == "running" and "slow one" in mcp.greysearch_health({})
-    monkeypatch.setenv("GREYSEARCH_WAIT_S", "5")
+    monkeypatch.setenv("GREYSEARCH_WAIT_S", "50")
+    done.set()
     assert mcp.greysearch_health({"run_id": first["run_id"]}) == "ANSWER"
     assert "No research called" in mcp.greysearch_health({"run_id": "run-x"})
 

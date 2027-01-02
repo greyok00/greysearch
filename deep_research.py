@@ -6,7 +6,8 @@ import math
 import re
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_for
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
@@ -20,7 +21,7 @@ from page_reader import Gaps, canonical, domain, read_page, read_pages, same, si
 from ranking import STOP, Judge, flat, is_prose, rank, scaled, short_query, tokens
 
 MAX_QUESTIONS = 12
-SEARCH_WORKERS = 8
+SEARCH_WORKERS = 12
 STRONG_SITES = 4
 GOOD = 1.0
 GOOD_RANGE = 5.0
@@ -61,8 +62,9 @@ def _lanes(question: str, include: List[str]) -> List[tuple]:
     return lanes
 
 
-def search(jobs: List[tuple], asked: Optional[Counter] = None) -> Dict[int, Dict[str, dict]]:
-    """jobs = (question number, query, category, engines)."""
+def search(jobs: List[tuple], asked: Optional[Counter] = None, seconds: float = 90.0,
+           late: Optional[List[Future]] = None) -> Dict[int, Dict[str, dict]]:
+    """jobs = (question number, query, category, engines). What is not back in time waits in `late` for the next round."""
     found: Dict[int, Dict[str, dict]] = defaultdict(dict)
 
     def one(job: tuple) -> tuple:
@@ -75,8 +77,8 @@ def search(jobs: List[tuple], asked: Optional[Counter] = None) -> Dict[int, Dict
             if asked is not None:
                 asked.update(domain(h) for h in hosts)
             return qi, rows
-        if category == "direct":
-            rows, hand = direct_engines.search(query, count=1)
+        if category in ("direct", "more"):
+            rows, hand = direct_engines.search(query, count=1 if category == "direct" else 2)
             if asked is not None:
                 asked.update(hand)
             return qi, rows
@@ -85,21 +87,26 @@ def search(jobs: List[tuple], asked: Optional[Counter] = None) -> Dict[int, Dict
             asked.update(hand)
         return qi, rows
 
-    with ThreadPoolExecutor(SEARCH_WORKERS) as pool:
-        lists = list(pool.map(one, jobs))
+    late = [] if late is None else late
+    lists = [f.result() for f in late if f.done() and not f.exception()]
+    late[:] = [f for f in late if not f.done()]
+    end = time.monotonic() + seconds
+    first = ("general", "reference", "news", "science", "direct", "instances")
+    pool = ThreadPoolExecutor(SEARCH_WORKERS)
+    running = {pool.submit(one, job): job for job in sorted(jobs, key=lambda j: first.index(j[2]) if j[2] in first else 0)}
+    back = wait_for(running, seconds).done
     useful = Counter()
-    for (qi, query, *_), (_, rows) in zip(jobs, lists):
-        useful[qi] += sum(engine_rota.on_topic(query, r) for r in rows)
-    empty = {j[0] for j in jobs if useful[j[0]] < 4}
-    for qi in empty:
-        query = next(j[1] for j in jobs if j[0] == qi)
-        try:
-            rows, hand = direct_engines.search(query)
-            if asked is not None:
-                asked.update(hand)
+    for future in back:
+        if not future.exception():
+            (qi, rows), query = future.result(), running[future][1]
             lists.append((qi, rows))
-        except Exception:
-            continue
+            useful[qi] += sum(engine_rota.on_topic(query, r) for r in rows)
+    again = [] if end - time.monotonic() < 15 else [
+        pool.submit(one, next(j for j in jobs if j[0] == qi)[:2] + ("more", ())) for qi in {j[0] for j in jobs if useful[j[0]] < 4}]
+    more = wait_for(again, max(0.0, end - time.monotonic())).done
+    lists += [f.result() for f in more if not f.exception()]
+    pool.shutdown(wait=False, cancel_futures=True)
+    late += [f for f in [*running, *again] if f not in back and f not in more and not f.cancelled()]
     for qi, rows in lists:
         for place, row in enumerate(rows):
             url = canonical(str(row.get("url") or ""))
@@ -172,7 +179,7 @@ def _menu(text: str) -> bool:
 def _numbers(text: str) -> set:
     return {n for n in (re.sub(r"[^\d.]", "", m).strip(".") for m in _NUMBER.findall(text)) if n}
 
-_TURN = re.compile(r"\b(not|no|never|none|cannot|can't|won't|don't|doesn't|didn't|isn't|aren't|wasn't|without|stops?|stopped|"
+_TURN = re.compile(r"\b(not|no|never|none|cannot|\w+n['\u2019]t|without|stops?|stopped|"
                    r"fails?|failed|unable|impossible|false|myth|wrong|lacks?|ceased?|banned|prevents?)\b", re.I)
 
 
@@ -239,6 +246,15 @@ def statements(question: str, pool: List[dict], titles: Dict[int, str], fresh: D
         picked.sort(key=lambda r: r["at"])
     return picked, differ
 
+def whole(ask: str, question: str) -> str:
+    """A smaller question that leaves out what it is about, such as "Who can apply?", with the subject added."""
+    mine = set(tokens(ask))
+    shared = mine & set(tokens(question))
+    if ask == question or len(shared) > 1 or (shared and len(mine) > 3):
+        return ask
+    return f"{ask} ({short_query(question)})"
+
+
 def evidence(question: str, pages: List[dict], judge: Judge, count: int) -> dict:
     pool = [{"text": p, "n": page["n"], "site": site(page["url"])} for page in pages for p in page["passages"]]
     titles = {page["n"]: page["title"] for page in pages}
@@ -278,13 +294,17 @@ def leads(questions: List[str], found: List[dict]) -> List[str]:
     """Names that keep coming up and were not asked about."""
     asked = set(tokens(" ".join(questions)))
     names: Dict[str, set] = defaultdict(set)
+    inside = set()  # a capital letter says "name" only inside a sentence; every first word has one
     for f in found:
         for p in f["all"]:
-            for name in re.findall(r"\b(?:[A-Z][\w-]+(?:\s+[A-Z0-9][\w-]*){0,3})", p["text"]):
+            for m in re.finditer(r"\b(?:[A-Z][\w-]+(?:\s+[A-Z0-9][\w-]*){0,3})", p["text"]):
+                name = m[0]
+                if re.search(r"[\w,;)'’]\s+$", p["text"][max(0, m.start() - 4):m.start()]):
+                    inside.add(name)
                 words = [w for w in tokens(name) if w not in asked]
                 if words and len(name) > 3 and name.split()[0].lower() not in STOP:
                     names[name].add(p["site"])
-    top = sorted((n for n in names.items() if len(n[1]) > 1), key=lambda n: (-len(n[1]), -len(n[0])))
+    top = sorted((n for n in names.items() if len(n[1]) > 1 and n[0] in inside), key=lambda n: (-len(n[1]), -len(n[0])))
     return [n for n, _ in top[:12]]
 
 
@@ -374,10 +394,14 @@ def _deliver(result: dict, found: List[dict], memory: Thread, want: Any, db: str
                 extra.append(f"PDF GUIDE: not made, {type(e).__name__}: {flat(e, 160)}")
         extra.append(BRIEF)
     if "rag" in want and result["ok"]:
-        result["rag"] = kept = library.keep(memory.id, result["used"], db)
-        extra.append(f"LIBRARY {db}: {kept['records_added']} records added from {len(kept['admitted'])} pages "
-                     f"({kept['records_before']} before, {kept['records_after']} now), {len(kept['rejected'])} pages turned down"
+        result["rag"] = kept = library.keep([p for p in memory.pages if p["n"] in result["used"]], db)
+        extra.append(f"LIBRARY {db}: {kept['added']} pages added, {kept['renewed']} renewed, {kept['pages']} in it now ({kept['path']})"
                      if kept["ok"] else f"LIBRARY: nothing kept, {kept['why']}")
+        program = library.rag() if kept["ok"] else None
+        if program:
+            kept["handed"] = given = library.hand_over(program, memory.id, result["used"], db)
+            extra.append(f"RAG {db}: {given.get('records_added', '?')} records added, {given.get('records_after', '?')} in it now"
+                         if given["ok"] else f"RAG: nothing added, {given['why']}")
     if not result["ok"] and set(want) - {"answer"}:
         extra.append("Nothing was found, so no wiki article was written and nothing was kept.")
     text = _write_up(result, found, memory, max_chars)
@@ -449,7 +473,7 @@ def from_thread(thread: str, output: Any = ("wiki",), db: str = "", question: st
     question = flat(question or was, 600) or asks[0]
     judge = Judge()
     per = max(3, min(9, int(max_chars * 0.72 / 760 / len(asks))))
-    found = [evidence(q, memory.pages, judge, per) for q in asks]
+    found = [{**evidence(whole(q, question), memory.pages, judge, per), "question": q} for q in asks]
     result = _result(question, found, memory, mode="thread", rounds=0, searches=0, engines=[], pages_read=0,
                      pages_before=len(memory.pages), elapsed_s=round(time.monotonic() - started), failed=[])
     return _deliver(result, found, memory, output, db, max_chars)
@@ -466,12 +490,17 @@ def research(question: str, questions: Optional[List[str]] = None, *, thread: st
     end = started + max(30.0, float(max_seconds))
     asks = [q for q in dict.fromkeys(flat(q, 400) for q in (questions or [])) if q][:MAX_QUESTIONS] or [flat(question, 400)]
     question = flat(question, 600) or asks[0]
-    language, abroad = (language or "")[:2].lower(), {}
+    parts = list(asks)
+    asks = [whole(ask, question) for ask in asks]
+    shown = dict(zip(asks, parts))
+    language, abroad, typed = (language or "")[:2].lower(), {}, {}
     if language and language != "en":
         for ask in asks[:MAX_QUESTIONS // 2]:
             said = translate.to(ask, language, "en")
             if said and said != ask:
-                abroad[said] = ask
+                abroad[said] = shown[ask]
+                shown[said] = said if ask == shown[ask] else re.sub(r"\s*[(\uff08][^()\uff08\uff09]*[)\uff09]\s*$", "", said)
+                typed[said] = translate.to(short_query(ask, 7), language, "en") or said  # filler words are only known in English
         asks += list(abroad)
     memory, judge, gaps = Thread(thread, question), Judge(), Gaps()
     earlier = len(memory.pages)
@@ -480,7 +509,7 @@ def research(question: str, questions: Optional[List[str]] = None, *, thread: st
     queries: List[tuple] = []
     hits: Dict[int, Dict[str, dict]] = defaultdict(dict)
     found: List[dict] = []
-    done = 0
+    done, late = 0, []
     for turn in range(max(1, min(int(rounds), 5))):
         left = end - time.monotonic()
         room = max_pages - (len(memory.pages) - earlier)
@@ -493,22 +522,23 @@ def research(question: str, questions: Optional[List[str]] = None, *, thread: st
         for i in thin:
             if not turn:
                 jobs += [(i, *lane, language) if asks[i] in abroad and lane[1] == "general" else (i, *lane)
-                         for lane in _lanes(asks[i], include or [])]
+                         for lane in _lanes(typed.get(asks[i], asks[i]), include or [])]
                 continue
             asked = set(tokens(asks[i]))
             near = Counter(t for p in found[i]["all"][:6] for t in set(tokens(p["text"]))
                            if t not in asked and len(t) > 3 and not t[0].isdigit())
             extra = [t for t, _ in near.most_common(4)]
-            words = short_query(asks[i], 6)
+            words = short_query(typed.get(asks[i], asks[i]), 6 if asks[i] in parts else 8)
             jobs.append((i, f"{words} {' '.join(extra[:2])}".strip(), "general", ()))
             if turn == 1:
-                other = f"{short_query(question, 4)} {words}" if len(asks) > 1 else f"{words} {' '.join(extra[2:])}"
+                other = f"{short_query(question, 4)} {words}" if len(asks) > 1 and asks[i] in parts else f"{words} {' '.join(extra[2:])}"
                 jobs.append((i, other.strip(), "instances", ()))
         jobs = [j for j in dict.fromkeys(jobs) if j[1:] not in queries]
         queries += [j[1:] for j in jobs]
         if progress:
             progress("searching", {"round": turn + 1, "searches": len(jobs), "pages_read": len(memory.pages)})
-        for i, rows in (_quick_hits(asks, engines_asked) if quick else search(jobs, engines_asked)).items():
+        for i, rows in (_quick_hits(asks, engines_asked) if quick else search(
+                jobs, engines_asked, max(40.0, left * 0.3), late)).items():
             for key, row in rows.items():
                 if key in hits[i]:
                     hits[i][key]["score"] += row["score"]
@@ -544,13 +574,13 @@ def research(question: str, questions: Optional[List[str]] = None, *, thread: st
             tried.add(same(page["url"]))
             memory.add(page)
         per = max(3, min(9, int(max_chars * 0.72 / 760 / len(asks))))
-        found = [{**evidence(q, memory.pages, judge, per), "of": abroad.get(q, ""), "language": language if q in abroad else ""}
+        found = [{**evidence(q, memory.pages, judge, per), "question": shown.get(q, q), "of": abroad.get(q, ""), "language": language if q in abroad else ""}
                  for q in asks]
         done = turn + 1
     result = _result(question, found, memory, mode="answer" if quick else "deep_research", rounds=done, searches=len(queries),
                      engines=sorted(engines_asked), pages_read=len(memory.pages) - earlier, pages_before=earlier,
                      elapsed_s=round(time.monotonic() - started), failed=[{"url": b["url"], "why": b["why"]} for b in failed])
-    memory.remember(question, asks)
+    memory.remember(question, parts)
     return _deliver(result, found, memory, output, db, max_chars)
 
 def _quick_hits(asks: List[str], asked: Counter) -> Dict[int, Dict[str, dict]]:
@@ -632,6 +662,24 @@ def _write_up(result: dict, found: List[dict], memory: Thread, max_chars: int) -
 _CLAUSE = re.compile(r";|,?\s+(?:whereas|although|though|while|but)\b", re.I)
 
 
+def _turned(claim: str, source: str) -> str:
+    """The word that says no on one side only, comparing each half of the claim with the half of the source closest to it."""
+    halves: List[str] = []
+    for half in _CLAUSE.split(claim):
+        if halves and len(set(tokens(half))) < 3:
+            halves[-1] += half
+        else:
+            halves.append(half)
+    parts = [c for x in _SENTENCE.split(source) for c in _CLAUSE.split(x)]
+    for half in halves:
+        want = set(tokens(half))
+        line = max(parts, key=lambda x: len(want & set(tokens(x))) - len(tokens(x)) / 200, default="")
+        here, there = (sorted({w.lower() for w in _TURN.findall(x)}) for x in (half, line))
+        if bool(here) != bool(there):
+            return (here or there)[0]
+    return ""
+
+
 def verify(claims: List[str], thread: str) -> dict:
     memory, judge = Thread(thread, thread), Judge()
     if not memory.pages:
@@ -649,11 +697,7 @@ def verify(claims: List[str], thread: str) -> dict:
         missing = sorted(_numbers(text) - _numbers(nearby))
         elsewhere = [n for n in missing if n in _numbers(" ".join(p["text"] for p in pages))]
         share = len(set(tokens(text)) & set(tokens(nearby))) / max(1, len(set(tokens(text))))
-        turned = {w.lower() for w in _TURN.findall(text)}
-        want = set(tokens(text))
-        parts = [c for x in _SENTENCE.split(nearby) for c in _CLAUSE.split(x)]
-        line = max(parts, key=lambda x: len(want & set(tokens(x))) - len(tokens(x)) / 200, default="")
-        turned_there = {w.lower() for w in _TURN.findall(line)}
+        turned = _turned(text, nearby)
         if unknown and not pages:
             verdict = f"NO SUCH SOURCE {sorted(unknown)}"
         elif not best or share < 0.4 or (best[0][2] is not None and best[0][2] < 0):
@@ -661,9 +705,8 @@ def verify(claims: List[str], thread: str) -> dict:
         elif missing:
             verdict = (f"NUMBER NOT FOUND ({', '.join(missing)})" if len(elsewhere) < len(missing)
                        else f"NUMBER IS ELSEWHERE in the source, not in this passage ({', '.join(missing)})")
-        elif bool(turned) != bool(turned_there):
-            verdict = ("MEANING MAY BE REVERSED (one side says "
-                       f"'{sorted(turned or turned_there)[0]}', the other does not)")
+        elif turned:
+            verdict = f"MEANING MAY BE REVERSED (one side says '{turned}', the other does not)"
         else:
             verdict = "PASSAGE FOUND, confirm it says this"
         counts[re.split(r" [(\[]|,", verdict)[0]] += 1

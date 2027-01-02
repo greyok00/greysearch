@@ -148,6 +148,7 @@ class Judge:
         with cls._lock:
             if cls._model is None:
                 try:
+                    os.environ["ORT_DISABLE_TELEMETRY"] = "1"  # read once, while it is being imported
                     import onnxruntime
                     if not fetch_model():
                         return None
